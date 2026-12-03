@@ -16,7 +16,7 @@ export function createReviewSnapshot(items, gpsMode, options = {}) {
     estimatedTimes.set(key, (estimatedTimes.get(key) || 0) + 1);
     return key;
   });
-  const files = items.map(({ photo, session, corrected, baseline, assignment, zoneResolution, siteZone, zoneConfirmed, chosenInstant, renameEstimate }, index) => {
+  const files = items.map(({ photo, session, corrected, clockOverride, baseline, assignment, zoneResolution, siteZone, zoneConfirmed, chosenInstant, renameEstimate }, index) => {
     const gps = session?.gps;
     const valid = gps && Number.isFinite(gps.latitude) && Number.isFinite(gps.longitude) && Math.abs(gps.latitude) <= 90 && Math.abs(gps.longitude) <= 180;
     const candidates = Array.isArray(zoneResolution?.candidates) ? zoneResolution.candidates : [];
@@ -87,6 +87,8 @@ export function createReviewSnapshot(items, gpsMode, options = {}) {
       warnings: assigned ? [
         'Photo provenance and original baseline are unverified',
         'Duplicate metadata and write fidelity are unverified',
+        ...(clockOverride ? [clockOverride.seconds === null ? 'Check the batch and session camera clock errors before preparing this photo' :
+          `Session camera clock error: ${clockOverride.seconds} s${clockOverride.seconds !== clockOverride.batchSeconds ? ` (batch: ${clockOverride.batchSeconds} s)` : ''}`] : []),
         ...(photo.gpsWarning ? [photo.gpsWarning] : []),
         ...(session.gpsWarning && !valid ? [session.gpsWarning] : []),
         ...(gpsMode === 'replace' && !valid && !session.gpsWarning ? ['Assigned session has no usable coordinates'] : []),

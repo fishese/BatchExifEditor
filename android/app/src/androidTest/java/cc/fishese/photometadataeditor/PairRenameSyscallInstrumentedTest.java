@@ -7,6 +7,7 @@ import android.os.ParcelFileDescriptor;
 import android.system.Os;
 import android.system.OsConstants;
 import android.system.StructStat;
+import android.util.Log;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import androidx.test.platform.app.InstrumentationRegistry;
 import java.io.File;
@@ -14,6 +15,7 @@ import java.io.FileDescriptor;
 import java.nio.file.DirectoryStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
@@ -40,6 +42,7 @@ public class PairRenameSyscallInstrumentedTest {
 
     // The test-only library accepts only these fixture selectors and has no path input.
     private static native int renameFixtureNoReplace(int directoryFd, int fixture);
+    private static native int linkHeldJpegFixture(int directoryFd, int sourceFd, boolean procFdRoute);
 
     @Before public void openSyntheticDirectory() throws Exception {
         assumeTrue("Explicit emulator syscall opt-in required", "true".equals(
@@ -182,6 +185,95 @@ public class PairRenameSyscallInstrumentedTest {
         assertArrayEquals(OCCUPANT, Files.readAllBytes(jpegTarget));
         assertSameIdentity(reviewed, Os.lstat(saved.toString()));
         assertArrayEquals(JPEG_BYTES, Files.readAllBytes(saved));
+    }
+
+    @Test public void emptyPathLinkBindsTheHeldInodeOrLeavesEveryNameAlone() throws Exception {
+        observeDescriptorLink(false);
+    }
+
+    @Test public void procFdLinkBindsTheHeldInodeOrLeavesEveryNameAlone() throws Exception {
+        observeDescriptorLink(true);
+    }
+
+    @Test public void descriptorLinkDoesNotReplaceAFileOrDanglingSymlink() throws Exception {
+        Files.write(jpeg, JPEG_BYTES);
+        try (ParcelFileDescriptor source = openJpeg()) {
+            for (boolean procFdRoute : new boolean[]{false, true}) {
+                Files.write(jpegTarget, OCCUPANT);
+                StructStat occupant = Os.lstat(jpegTarget.toString());
+                assertBlockedLink(link(source, procFdRoute));
+                assertSameIdentity(occupant, Os.lstat(jpegTarget.toString()));
+                assertArrayEquals(OCCUPANT, Files.readAllBytes(jpegTarget));
+                Files.delete(jpegTarget);
+
+                Path missing = directory.resolve("NoSuchFile");
+                Files.createSymbolicLink(jpegTarget, missing);
+                assertBlockedLink(link(source, procFdRoute));
+                assertEquals(missing, Files.readSymbolicLink(jpegTarget));
+                assertFalse(Files.exists(missing));
+                Files.delete(jpegTarget);
+                assertArrayEquals(JPEG_BYTES, Files.readAllBytes(jpeg));
+                assertEquals(1, Os.fstat(source.getFileDescriptor()).st_nlink);
+            }
+        }
+    }
+
+    @Test public void refusesAnUnlinkedSourceDescriptor() throws Exception {
+        Files.write(jpeg, JPEG_BYTES);
+        try (ParcelFileDescriptor source = openJpeg()) {
+            Files.delete(jpeg);
+            assertEquals(0, Os.fstat(source.getFileDescriptor()).st_nlink);
+            assertEquals(-OsConstants.ESTALE, link(source, false));
+            assertEquals(-OsConstants.ESTALE, link(source, true));
+            assertFalse(Files.exists(jpegTarget, LinkOption.NOFOLLOW_LINKS));
+        }
+    }
+
+    private void observeDescriptorLink(boolean procFdRoute) throws Exception {
+        Files.write(jpeg, JPEG_BYTES);
+        try (ParcelFileDescriptor source = openJpeg()) {
+            StructStat reviewed = Os.fstat(source.getFileDescriptor());
+            Path saved = Files.move(jpeg, directory.resolve("Reviewed.JPG"));
+            Files.write(jpeg, OCCUPANT);
+            StructStat replacement = Os.lstat(jpeg.toString());
+            assertNotEquals(reviewed.st_ino, replacement.st_ino);
+
+            int result = link(source, procFdRoute);
+            Log.i("PMEPairLinkProbe", (procFdRoute ? "PROC_FD" : "AT_EMPTY_PATH") + " linkat result=" + result
+                + (result < 0 ? " (" + Os.strerror(-result) + ")" : ""));
+            if (result == 0) {
+                assertSameIdentity(reviewed, Os.lstat(jpegTarget.toString()));
+                assertArrayEquals(JPEG_BYTES, Files.readAllBytes(jpegTarget));
+                assertEquals(2, Os.fstat(source.getFileDescriptor()).st_nlink);
+            } else {
+                assertPathRouteUnavailable(result);
+                assertFalse(Files.exists(jpegTarget, LinkOption.NOFOLLOW_LINKS));
+                assertEquals(1, Os.fstat(source.getFileDescriptor()).st_nlink);
+            }
+            assertSameIdentity(reviewed, Os.lstat(saved.toString()));
+            assertArrayEquals(JPEG_BYTES, Files.readAllBytes(saved));
+            assertSameIdentity(replacement, Os.lstat(jpeg.toString()));
+            assertArrayEquals(OCCUPANT, Files.readAllBytes(jpeg));
+        }
+    }
+
+    private static void assertBlockedLink(int result) {
+        if (result != -OsConstants.EEXIST) assertPathRouteUnavailable(result);
+    }
+
+    private static void assertPathRouteUnavailable(int result) {
+        assertTrue("Unexpected descriptor link result " + result,
+            result == -OsConstants.EPERM || result == -OsConstants.EACCES || result == -OsConstants.ENOENT
+                || result == -OsConstants.EOPNOTSUPP || result == -OsConstants.ENOSYS
+                || result == -OsConstants.EINVAL || result == -OsConstants.EXDEV);
+    }
+
+    private ParcelFileDescriptor openJpeg() throws Exception {
+        return ParcelFileDescriptor.open(jpeg.toFile(), ParcelFileDescriptor.MODE_READ_ONLY);
+    }
+
+    private int link(ParcelFileDescriptor source, boolean procFdRoute) {
+        return linkHeldJpegFixture(heldDirectory.getFd(), source.getFd(), procFdRoute);
     }
 
     private int rename(int fixture) { return renameFixtureNoReplace(heldDirectory.getFd(), fixture); }

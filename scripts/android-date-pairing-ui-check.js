@@ -107,6 +107,10 @@ try {
   };
   await dragPhoto('photo1.jpg', 'Synthetic second dive');
   await dragPhoto('photo1.jpg', 'Synthetic first dive');
+  await click('Undo assignment');
+  await waitFor(`(() => {const group=[...document.querySelectorAll('[data-photo-group]')].find(g=>g.querySelector('summary')?.textContent.includes('Synthetic second dive'));return !!group?.querySelector('[aria-label="View details for photo1.jpg"]');})()`, 'Undo did not restore the previous assignment');
+  await click('Redo assignment');
+  await waitFor(`(() => {const group=[...document.querySelectorAll('[data-photo-group]')].find(g=>g.querySelector('summary')?.textContent.includes('Synthetic first dive'));return !!group?.querySelector('[aria-label="View details for photo1.jpg"]');})()`, 'Redo did not restore the later assignment');
   await evaluate(`document.querySelector('[aria-label="View details for photo1.jpg"]').click()`);
   await waitFor(`!![...document.querySelectorAll('label')].find(l=>l.textContent.trim().startsWith('Assignment'))`, 'Synthetic photo details did not open');
   await select('Assignment', `JSON.stringify(['manual','','second'])`);
@@ -144,6 +148,24 @@ try {
   if (requests.length !== 2 || !requests.some(r=>r.name==='photo1.jpg' && r.expectedCorrected==='2026:02:23 09:09:23' && r.subseconds==='123' && r.cameraErrorSeconds===expectedError && r.selectedOffsetMinutes===480)
       || !requests.some(r=>r.name==='photo2.jpg' && r.expectedCorrected==='2026:02:24 09:29:23' && r.cameraErrorSeconds===expectedError && r.selectedOffsetMinutes===480))
     throw new Error('Draft bridge requests do not match the paired date and residual clock correction');
+  await select('Assignment', `JSON.stringify(['manual','','first'])`);
+  await evaluate(`document.querySelector('.session-clock').open=true`);
+  await evaluate(`(() => {for (const [index,value] of [[0,'60'],[1,'-30']]) {const e=document.querySelectorAll('.session-clock input')[index];Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,value);e.dispatchEvent(new Event('input',{bubbles:true}));}})()`);
+  await waitFor(`document.querySelector('[aria-label="Selected photo details"]').textContent.includes('2026-02-23T09:09:00.123')`, 'First session override did not affect its assigned photo');
+  await evaluate(`(() => {const e=[...document.querySelectorAll('label')].find(l=>l.textContent.includes('I confirm this timezone applies to the selected photos')).querySelector('input');if(!e.checked)e.click();})()`);
+  await waitFor(`![...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Resolve photo offsets').disabled`, 'Timezone confirmation was not renewed for session overrides');
+  await click('Resolve photo offsets');
+  await waitFor(`document.body.textContent.includes('Site offset (Asia/Singapore): UTC+08:00')`, 'Session override offset did not resolve');
+  await click('Create review snapshot');
+  await waitFor(`!![...document.querySelectorAll('h2')].find(h=>h.textContent.trim()==='Original photo access')`, 'Session override review did not appear');
+  await click('Check original photo access');
+  await waitFor(`(document.body.textContent.match(/Original bytes read and fingerprinted/g)||[]).length===3`, 'Session override source checks did not complete');
+  await click('Prepare drafts for assigned photos');
+  await waitFor(`window.__pmeRequests.length===4 && document.body.textContent.includes('Draft preparation finished')`, 'Session override draft requests did not complete');
+  const sessionRequests = await evaluate(`window.__pmeRequests.slice(2).map(r=>({name:r.name,expectedCorrected:r.expectedCorrected,cameraErrorSeconds:r.cameraErrorSeconds,subseconds:r.subseconds}))`);
+  if (!sessionRequests.some(r=>r.name==='photo1.jpg' && r.expectedCorrected==='2026:02:23 09:09:00' && r.subseconds==='123' && r.cameraErrorSeconds===-784*86400+60)
+      || !sessionRequests.some(r=>r.name==='photo2.jpg' && r.expectedCorrected==='2026:02:24 09:30:30' && r.cameraErrorSeconds===-784*86400-30))
+    throw new Error('Distinct session corrections did not reach the draft bridge');
   await send('Page.reload'); await resume(true);
   await waitFor(`[...document.querySelectorAll('label')].find(l=>l.textContent.trim().startsWith('Camera clock error in seconds')).querySelector('input').value==='0'`, 'Changed anchor timestamp did not clear the stale estimate');
   await waitFor(`document.body.textContent.includes('Date shift: +784 day(s)')`, 'Saved date pairing did not resume');
@@ -161,5 +183,5 @@ try {
   await waitFor(`document.body.textContent.includes('Date shift: +783 day(s)')`, 'Missing reference evidence could not be reselected');
   await send('Page.reload'); await resume(true, true);
   await waitFor(`document.body.textContent.includes('Select a reference again if its date changed') && [...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Create review snapshot').disabled`, 'Changed photo date did not invalidate saved pairing');
-  console.log('Synthetic Android UI verified touchscreen reassignment, pairing, persistence, stale references, and anchor correction invalidation.');
+  console.log('Synthetic Android UI verified touchscreen reassignment, undo/redo, pairing, session-specific draft corrections, persistence, stale references, and anchor invalidation.');
 } finally { socket.close(); }

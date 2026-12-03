@@ -7,6 +7,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
+import android.os.Process;
 import android.provider.MediaStore;
 import android.system.Os;
 import android.system.OsConstants;
@@ -20,8 +21,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.Test;
@@ -55,7 +58,7 @@ public final class JpegMtimeReadOnlyObservationInstrumentedTest {
         Uri media = JpegMtimeCapability.primaryImageUri(uri);
         String name = "pme-mtime-readonly-" + id + ".jpg";
         File primaryRoot = Environment.getExternalStorageDirectory().getCanonicalFile();
-        File path = new File(primaryRoot, "Pictures/PME-Mtime-ReadOnly/" + name);
+        File path = new File(primaryRoot, "testexif/" + name);
         String[] columns = {MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.DISPLAY_NAME,
             MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.SIZE};
         BackupPlanStore.Plan review;
@@ -70,9 +73,6 @@ public final class JpegMtimeReadOnlyObservationInstrumentedTest {
         }
         assertEquals(path, JpegMtimeCapability.currentPath(context.getContentResolver(), media, review, primaryRoot));
         StructStat before = Os.lstat(path.getPath());
-        if ("true".equals(args.getString("pmeMtimeKernelDiagnostics"))) {
-            logKernelAvailability(context, media, path, before);
-        }
         JpegMtimeReadOnlyObservation found = JpegMtimeReadOnlyObservation.observe(context, review, path);
         assertEquals(uri, found.sourceUri);
         assertEquals(primaryRoot.getPath(), found.primaryRoot);
@@ -96,10 +96,17 @@ public final class JpegMtimeReadOnlyObservationInstrumentedTest {
         assertEquals(before.st_ino, after.st_ino);
         assertEquals(before.st_mtim, after.st_mtim);
         assertEquals(before.st_ctim, after.st_ctim);
+
+        String comparisonPhase = args.getString("pmeMtimeKernelComparison");
+        if (comparisonPhase != null || "true".equals(args.getString("pmeMtimeKernelDiagnostics"))) {
+            logKernelAvailability(context, media, path, before, review, comparisonPhase,
+                args.getString("pmeMtimeKernelComparisonKey"));
+        }
     }
 
     /** Samples under the target app's ordinary policy. Only availability and equality are reported. */
-    private static void logKernelAvailability(Context context, Uri media, File path, StructStat expected) throws Exception {
+    private static void logKernelAvailability(Context context, Uri media, File path, StructStat expected,
+            BackupPlanStore.Plan review, String phase, String key) throws Exception {
         JpegMtimeCapability.requireReadAccess(context, media);
         FileDescriptor direct = JpegMtimeCapability.openReadOnly(path);
         try (ParcelFileDescriptor directFd = ParcelFileDescriptor.dup(direct);
@@ -113,16 +120,43 @@ public final class JpegMtimeReadOnlyObservationInstrumentedTest {
                 assertEquals(expected.st_ino, actual.st_ino);
             }
             String bootId = readSmallText(Paths.get("/proc/sys/kernel/random/boot_id"), 37);
-            boolean bootIdAvailable = bootId != null && bootId.matches(
-                "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\n?");
+            bootId = bootId != null && bootId.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\n?")
+                ? bootId.trim() : null;
             String directMount = legacyMountId(directFd);
             String originalMount = legacyMountId(originalFd);
-            Log.i("PmeMtimeKernelProbe", "kernelBootIdAvailable=" + bootIdAvailable
+            Log.i("PmeMtimeKernelProbe", "kernelBootIdAvailable=" + (bootId != null)
                 + " directLegacyMountIdAvailable=" + (directMount != null)
                 + " originalLegacyMountIdAvailable=" + (originalMount != null)
                 + " legacyMountIdsMatch=" + (directMount != null && directMount.equals(originalMount)));
+            if (phase != null) {
+                JpegMtimeRestartDiagnostics.Sample sample = JpegMtimeRestartDiagnostics.sample(key,
+                    review.id + "\n" + review.sourceUri + "\n" + review.sha256, Process.myPid(), bootId, directMount, originalMount);
+                compareAcrossProcesses(context, review.id, phase, sample);
+            }
         } finally {
             Os.close(direct);
+        }
+    }
+
+    private static void compareAcrossProcesses(Context context, String fixtureId, String phase,
+            JpegMtimeRestartDiagnostics.Sample sample) throws Exception {
+        Path receipt = context.getCacheDir().toPath().resolve("pme-mtime-kernel-" + fixtureId + ".receipt");
+        switch (phase) {
+            case "capture":
+                Files.write(receipt, sample.encode().getBytes(StandardCharsets.US_ASCII), StandardOpenOption.WRITE,
+                    StandardOpenOption.CREATE_NEW, LinkOption.NOFOLLOW_LINKS);
+                return;
+            case "compare":
+                try {
+                    JpegMtimeRestartDiagnostics.Sample previous = JpegMtimeRestartDiagnostics.decode(
+                        readSmallText(receipt, JpegMtimeRestartDiagnostics.MAX_RECEIPT_BYTES));
+                    Log.i("PmeMtimeKernelProbe", JpegMtimeRestartDiagnostics.compare(previous, sample));
+                } finally {
+                    Files.deleteIfExists(receipt);
+                }
+                return;
+            default:
+                throw new IOException("Unknown diagnostic test phase");
         }
     }
 
@@ -137,7 +171,7 @@ public final class JpegMtimeReadOnlyObservationInstrumentedTest {
 
     private static String readSmallText(Path path, int limit) {
         byte[] bytes = new byte[limit + 1];
-        try (InputStream input = Files.newInputStream(path)) {
+        try (InputStream input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
             int length = 0;
             while (length < bytes.length) {
                 int read = input.read(bytes, length, bytes.length - length);

@@ -19,6 +19,8 @@ const css = await readFile(new URL(index.match(/href="(\/assets\/[^"]+\.css)"/)[
 function mockBridge() {
   window.addEventListener('error', event => { window.syntheticPageError = event.message; });
   window.androidBridge = {};
+  window.syntheticDrafts = [];
+  window.syntheticResolutions = [];
   const photos = ['first', 'second'].map(name => ({
     uri: 'content://pme-synthetic/' + name, name: name + '.jpg', size: 100, modified: 1,
     captureTime: '2024:01:01 09:00:00', metadataStatus: 'needs review', companion: 'not checked',
@@ -32,17 +34,34 @@ function mockBridge() {
   const responses = {
     choosePhotos: { photos, persisted: true },
     resumePhotos: { photos },
+    forgetPhotos: {},
     listDraftReviews: { items: [] },
     batchWriteStatus: { running: false, sourceMutationIdle: true },
     recheck: { results: photos.map((photo, index) => ({ uri: photo.uri, state: index ? 'no metadata change observed' : 'changed' })) },
     thumbnail: { data: '' },
+    requestOriginalAccess: {},
+    checkOriginalAccess: {},
+    resolveWallTime: {},
+    prepareDraftReview: {},
     addListener: { remove() {} },
   };
   window.Capacitor = {
     PluginHeaders: [{ name: 'PhotoBrowser', methods: [
       ...Object.keys(responses), 'readSharedImport', 'readSessionJson', 'writeAvailability', 'removeListener', 'cancelOriginalAccess',
     ].map(name => ({ name, rtype: 'promise' })) }],
-    nativePromise: async (plugin, name) => responses[name] ?? {},
+    nativePromise: async (plugin, name, options) => {
+      if (name === 'checkOriginalAccess') return { results: options.sources.map(source => ({ uri: source.uri, state: 'original bytes fingerprinted', sha256: 'a'.repeat(64) })) };
+      if (name === 'resolveWallTime') {
+        window.syntheticResolutions.push(options.wallTime);
+        if (window.holdResolution) await new Promise(resolve => { window.finishResolution = resolve; });
+        return { status: 'unique', candidates: [{ epochMillis: Date.parse(options.wallTime + 'Z'), offsetMinutes: 0 }] };
+      }
+      if (name === 'prepareDraftReview') {
+        window.syntheticDrafts.push(options);
+        return { status: 'NO_CHANGE', corrected: options.expectedCorrected, offset: '+00:00', warnings: [] };
+      }
+      return responses[name] ?? {};
+    },
   };
 }
 
@@ -94,12 +113,24 @@ async function waitFor(expression) {
   throw new Error('Timed out waiting for: ' + expression + '\n' + diagnostic);
 }
 const button = text => `[...document.querySelectorAll('button')].find(button => button.textContent.trim() === ${JSON.stringify(text)})`;
+const undo = button('Undo assignment');
+const redo = button('Redo assignment');
+const historyEmpty = `(${undo}).disabled && (${redo}).disabled`;
 const group = name => `[...document.querySelectorAll('.photo-group')].find(group => group.querySelector('summary').textContent.startsWith(${JSON.stringify(name)}))`;
 const tile = name => `document.querySelector('[aria-label="View details for ${name}.jpg"]')`;
 const handle = name => `${tile(name)}.parentElement.querySelector('.photo-drag-handle')`;
 const detail = `document.querySelector('[aria-label="Selected photo details"]')`;
 const assignment = `[...${detail}.querySelectorAll('label')].find(label => label.textContent.startsWith('Assignment')).querySelector('select')`;
 const review = `[...document.querySelectorAll('section.panel')].find(panel => panel.querySelector('h2')?.textContent === 'Review changes')`;
+const input = text => `[...document.querySelectorAll('label')].find(label => label.textContent.trim().startsWith(${JSON.stringify(text)}))?.querySelector('input')`;
+const override = index => `document.querySelectorAll('.session-clock input')[${index}]`;
+const batchZoneConfirmation = input('I confirm this timezone applies to the selected photos');
+const secondSessionZone = `document.querySelectorAll('.session-zone')[1]`;
+const updateInput = (element, value) => evaluate(`(() => {
+  const input = ${element};
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)});
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+})()`);
 const position = expression => evaluate(`(() => {
   const box = (${expression}).getBoundingClientRect();
   return { x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2) };
@@ -127,6 +158,7 @@ try {
   await waitFor(`!!(${button('Select photos')})`);
   await evaluate(`(${button('Select photos')}).click()`);
   await waitFor(`!!${tile('first')} && ${containsPhoto('First dive', 'first')}`);
+  assert.equal(await evaluate(historyEmpty), true);
   assert.equal(await evaluate(`(${group('Second dive')}).open`), false);
   assert.equal(await evaluate(`getComputedStyle(${handle('first')}).touchAction`), 'none');
   assert.equal(await evaluate(`getComputedStyle(${tile('first')}).touchAction`), 'auto');
@@ -155,6 +187,7 @@ try {
   await waitFor(`!document.querySelector('[data-drop-active]')`);
   assert.equal(await evaluate(containsPhoto('First dive', 'first')), true);
   assert.equal(await evaluate(`(${review}).textContent.includes('2 photo(s)')`), true);
+  assert.equal(await evaluate(historyEmpty), true);
 
   // Holding a captured touch at the viewport edge moves the document.
   await touch('touchStart', start);
@@ -168,6 +201,10 @@ try {
   await waitFor(`${containsPhoto('Second dive', 'first')} && !(${review}).textContent.includes('2 photo(s)')`);
   assert.equal(await evaluate(`!!${detail}`), false);
   assert.equal(await evaluate(containsPhoto('First dive', 'second')), true);
+  await evaluate(`(${undo}).click()`);
+  await waitFor(containsPhoto('First dive', 'first'));
+  await evaluate(`(${redo}).click()`);
+  await waitFor(containsPhoto('Second dive', 'first'));
 
   await send('Emulation.setTouchEmulationEnabled', { enabled: false });
   await send('Emulation.setDeviceMetricsOverride', { width: 412, height: 732, deviceScaleFactor: 1, mobile: false });
@@ -184,6 +221,7 @@ try {
   await evaluate(`${tile('first')}.click()`);
   await waitFor(`!!${detail}`);
   assert.equal(await evaluate(`(${assignment}).value`), '');
+  assert.equal(await evaluate(`${detail}.textContent.includes('Grouping time estimate') && ${detail}.textContent.includes('2024-01-01T09:00:00')`), true);
   await evaluate(`(() => {
     const select = ${assignment};
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, (${group('Second dive')}).dataset.photoGroup);
@@ -192,6 +230,10 @@ try {
   await waitFor(containsPhoto('Second dive', 'first'));
   await evaluate(`(${button('Reset to suggestion')}).click()`);
   await waitFor(`${containsPhoto('First dive', 'first')}`);
+  await evaluate(`(${undo}).click()`);
+  await waitFor(containsPhoto('Second dive', 'first'));
+  await evaluate(`(${redo}).click()`);
+  await waitFor(`${containsPhoto('First dive', 'first')} && !Object.hasOwn(JSON.parse(localStorage.getItem('pme.batch.v1')).moves, 'content://pme-synthetic/first')`);
   await delay(150);
   await evaluate(`(${button('Create review snapshot')}).click()`);
   await waitFor(`!!(${button('Recheck sources')})`);
@@ -199,7 +241,112 @@ try {
   await waitFor(`(${assignment}).disabled && !${handle('first')}`);
   assert.equal(await evaluate(`!!${handle('second')}`), true);
   assert.equal(await evaluate(`(${button('Create review snapshot')}).disabled`), true);
+  assert.equal(await evaluate(historyEmpty), true);
+  await evaluate(`(${button('Rescan selected photos')}).click()`);
+  await waitFor(`${containsPhoto('Unassigned', 'first')} && !(${button('Create review snapshot')}).disabled`);
+  assert.equal(await evaluate(historyEmpty), true);
   console.log('Thumbnail scrolling, touch and mouse drops, edge scrolling, cancellation, review invalidation, Unassigned, manual selection, reset, and source locks passed.');
+
+  await evaluate(`(${button('Forget saved photos')}).click()`);
+  await waitFor(`!(${button('Forget saved photos')})`);
+  await evaluate(`(${button('Select photos')}).click()`);
+  await waitFor(`!(${button('Create review snapshot')}).disabled && ${containsPhoto('First dive', 'second')}`);
+  await evaluate(`${tile('first')}.click()`);
+  await waitFor(`!!${detail}`);
+  await evaluate(`document.querySelector('.session-clock').open = true`);
+  await updateInput(override(0), '36000');
+  await waitFor(`${detail}.textContent.includes('2023-12-31T23:00:00')`);
+  assert.equal(await evaluate(containsPhoto('First dive', 'first')), true);
+  await evaluate(`(${button('Create review snapshot')}).click()`);
+  await waitFor(`(${review}).textContent.includes('Session camera clock error: 36000 s (batch: 0 s)')`);
+
+  await updateInput(input('Batch site IANA timezone'), 'UTC');
+  await waitFor(`localStorage.getItem('pme.preferredZone') === 'UTC' && !(${batchZoneConfirmation}).disabled`);
+  await evaluate(`(${secondSessionZone}).open = true`);
+  await updateInput(`(${secondSessionZone}).querySelector('input[type=text]')`, 'UTC');
+  await waitFor(`!(${secondSessionZone}).querySelector('input[type=checkbox]').disabled`);
+  await evaluate(`(${secondSessionZone}).querySelector('input[type=checkbox]').click()`);
+  await waitFor(`(${secondSessionZone}).querySelector('input[type=checkbox]').checked`);
+  await evaluate(`(${batchZoneConfirmation}).click()`);
+  await waitFor(`!(${button('Resolve photo offsets')}).disabled`);
+  await evaluate(`window.holdResolution = true; (${button('Resolve photo offsets')}).click()`);
+  await waitFor('!!window.finishResolution');
+  await evaluate(`(${button('Create review snapshot')}).click()`);
+  await waitFor(`!!(${button('Recheck sources')})`);
+  await updateInput(override(0), '60');
+  await evaluate('window.holdResolution = false; window.finishResolution();');
+  await waitFor(`${detail}.textContent.includes('2024-01-01T08:59:00')`);
+  assert.equal(await evaluate(`(${batchZoneConfirmation}).checked`), false);
+  assert.equal(await evaluate(`(${secondSessionZone}).querySelector('input[type=checkbox]').checked`), false);
+  assert.equal(await evaluate(`!!(${button('Recheck sources')}) || ${detail}.textContent.includes('Site offset')`), false);
+
+  await updateInput(`(${secondSessionZone}).querySelector('input[type=text]')`, '');
+  await updateInput(override(1), '-30');
+  await evaluate(`(() => {
+    const select = ${assignment};
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, (${group('Second dive')}).dataset.photoGroup);
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await waitFor(`${containsPhoto('Second dive', 'first')} && ${detail}.textContent.includes('2024-01-01T09:00:30')`);
+  await evaluate(`(${undo}).click()`);
+  await waitFor(`${containsPhoto('First dive', 'first')} && ${detail}.textContent.includes('2024-01-01T08:59:00')`);
+  await evaluate(`(${batchZoneConfirmation}).click()`);
+  await waitFor(`!(${button('Resolve photo offsets')}).disabled`);
+  await evaluate(`(${button('Resolve photo offsets')}).click()`);
+  await waitFor(`${detail}.textContent.includes('Site offset (UTC)')`);
+  await evaluate(`(${button('Create review snapshot')}).click()`);
+  await waitFor(`!!(${button('Recheck sources')})`);
+  await evaluate(`(${redo}).click()`);
+  await waitFor(`${containsPhoto('Second dive', 'first')} && ${detail}.textContent.includes('2024-01-01T09:00:30')`);
+  assert.equal(await evaluate(`(${batchZoneConfirmation}).checked || !!(${button('Recheck sources')}) || ${detail}.textContent.includes('Site offset')`), false);
+  await evaluate(`(${batchZoneConfirmation}).click()`);
+  await waitFor(`!(${button('Resolve photo offsets')}).disabled`);
+  await evaluate(`(${button('Resolve photo offsets')}).click()`);
+  await waitFor(`${detail}.textContent.includes('Site offset (UTC)')`);
+  assert.deepEqual(await evaluate('window.syntheticResolutions.slice(-2)'), ['2024-01-01T09:00:30', '2024-01-01T08:59:00']);
+  await evaluate(`(${button('Create review snapshot')}).click()`);
+  await waitFor(`!!(${button('Check original photo access')})`);
+  await evaluate(`(${button('Check original photo access')}).click()`);
+  await waitFor(`document.body.textContent.includes('Original bytes read and fingerprinted')`);
+  await evaluate(`(${button('Prepare drafts for assigned photos')}).click()`);
+  await waitFor('window.syntheticDrafts.length === 2');
+  assert.deepEqual(await evaluate('window.syntheticDrafts.map(draft => [draft.cameraErrorSeconds, draft.expectedCorrected])'), [[-30, '2024:01:01 09:00:30'], [60, '2024:01:01 08:59:00']]);
+
+  await send('Page.reload');
+  await waitFor(`!!(${button('Resume saved photos')})`);
+  await evaluate(`(${button('Resume saved photos')}).click()`);
+  await waitFor(`${containsPhoto('Second dive', 'first')} && (${override(0)}).value === '60' && (${override(1)}).value === '-30'`);
+  assert.equal(await evaluate(historyEmpty), true);
+  assert.equal(await evaluate(`(${batchZoneConfirmation}).checked`), false);
+  await updateInput(override(1), '1.5');
+  await waitFor(`(${override(1)}).getAttribute('aria-invalid') === 'true'`);
+  await evaluate(`(${batchZoneConfirmation}).click()`);
+  await waitFor(`!(${button('Resolve photo offsets')}).disabled`);
+  await evaluate(`(${button('Resolve photo offsets')}).click()`);
+  await waitFor(`window.syntheticResolutions.length === 1 && !(${button('Resolve photo offsets')})?.disabled`);
+  assert.deepEqual(await evaluate('window.syntheticResolutions'), ['2024-01-01T08:59:00']);
+  await evaluate(`(${button('Create review snapshot')}).click()`);
+  await waitFor(`(${review}).textContent.includes('Check the batch and session camera clock errors')`);
+  await evaluate(`(${button('Check original photo access')}).click()`);
+  await waitFor(`document.body.textContent.includes('Original bytes read and fingerprinted')`);
+  await evaluate(`(${button('Prepare drafts for assigned photos')}).click()`);
+  await waitFor(`document.body.textContent.includes('Draft preparation finished.')`);
+  assert.deepEqual(await evaluate('window.syntheticDrafts.map(draft => draft.name)'), ['second.jpg']);
+  await evaluate(`${tile('second')}.click()`);
+  await waitFor(`!!${detail} && ${detail}.textContent.includes('second.jpg')`);
+  await evaluate(`(() => {
+    const select = ${assignment};
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, '');
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await waitFor(`${containsPhoto('Unassigned', 'second')} && !(${undo}).disabled`);
+  await evaluate(`(${undo}).click()`);
+  await waitFor(`${containsPhoto('First dive', 'second')} && !(${redo}).disabled`);
+  await evaluate(`window.confirm = () => true; document.querySelector('.sessions li:nth-child(2) button:last-child').click()`);
+  await waitFor(`${containsPhoto('Unassigned', 'first')} && !(${override(1)})`);
+  assert.equal(await evaluate(historyEmpty), true);
+  assert.deepEqual(await evaluate(`Object.values(JSON.parse(localStorage.getItem('pme.batch.v1')).sessionClockOverrides).map(entry => entry.value)`), ['60']);
+  console.log('Session clocks, per-photo draft payloads, undo and redo across clocks, and history cleared by rescan or session removal passed.');
 } finally {
   clearTimeout(timeout);
   browser.kill();

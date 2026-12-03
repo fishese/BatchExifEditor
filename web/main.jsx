@@ -9,6 +9,7 @@ import { filterReviewFiles } from '../src/review-filter.js';
 import { alignWallTime, dayShiftForDates, filenameTimeEstimate, matchingSessionWallTime, relativeDayShift, suggestRelativeAssignment, suggestSequenceAssignments } from '../src/relative-matching.js';
 import { estimateRenames } from '../src/rename-estimates.js';
 import { sessionKey, removeSessionAssignments } from '../src/session-identity.js';
+import { assignmentState, nextAssignmentChange, recordAssignment, replayAssignment } from '../src/assignment-history.js';
 import { lockRescannedSources, restoreMoves } from '../src/resume-batch.js';
 import { nativeHistoryIndex, openHistoryIndex } from '../src/history-index.js';
 import { lookupHistory } from '../src/history-lookup.js';
@@ -17,6 +18,7 @@ import { confirmBaseline, baselineForPhoto, embeddedBaselineForPhoto } from '../
 import { duplicateDiffs, prepareSessionImport, replaceDuplicate } from '../src/import-reconciliation.js';
 import { compareOriginalFingerprints, normalizeOriginalAccess, normalizeSourceRechecks } from '../src/original-recheck.js';
 import { effectiveSessionZone, sessionZoneContext } from '../src/session-zones.js';
+import { assignedCaptureTime, lockChangedSessionClockSources, restoreSessionClockOverrides, sessionClockSeconds, setSessionClockOverride } from '../src/session-clock.js';
 import { getDeviceTimeZone, initialSiteZone } from '../src/timezone.js';
 import { draftRequest } from '../src/draft-request.js';
 import { draftInventorySnapshot, runDraftOperation, timestampEvidenceWarning } from '../src/draft-inventory.js';
@@ -153,6 +155,8 @@ function App() {
   const [scanning, setScanning] = useState(false);
   const [updatingAccess, setUpdatingAccess] = useState(false);
   const [offset, setOffset] = useState('0');
+  const [sessionClockOverrides, setSessionClockOverrides] = useState({});
+  const clockResetRevision = useRef(0);
   const [anchorClock, setAnchorClock] = useState(null);
   const [datePairing, setDatePairing] = useState(null);
   const [anchorUri, setAnchorUri] = useState('');
@@ -163,7 +167,11 @@ function App() {
   const [confirmedZoneRevision, setConfirmedZoneRevision] = useState(null);
   const [zoneSuggestions, setZoneSuggestions] = useState(() => { try { const saved = JSON.parse(localStorage.getItem('pme.sessionZones.v1') || '{}'); return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {}; } catch { return {}; } });
   const [zoneConfirmations, setZoneConfirmations] = useState({});
-  const [moves, setMoves] = useState({});
+  const [assignments, setAssignments] = useState(assignmentState);
+  const { moves } = assignments;
+  function replaceMoves(next) {
+    setAssignments(current => assignmentState(typeof next === 'function' ? next(current.moves) : next));
+  }
   const [matchingMode, setMatchingMode] = useState('sequence');
   const [batchGap, setBatchGap] = useState('');
   const [selectedPhotoUri, setSelectedPhotoUri] = useState('');
@@ -318,7 +326,7 @@ function App() {
   useEffect(() => { try { localStorage.setItem('pme.sessionZones.v1', JSON.stringify(zoneSuggestions)); } catch { setError('Could not save session timezone suggestions.'); } }, [zoneSuggestions]);
   useEffect(() => {
     if (!activeFolderUri && !activePhotoUris.length) return;
-    const value = { ...(activeFolderUri ? { folderUri: activeFolderUri } : { photoUris: activePhotoUris }), sources: photos.map(p => ({ uri: p.uri, size: p.size, modified: p.modified })), moves, needsRescan: [...rescanRequired], offset, anchorClock, datePairing, gpsMode, renameEnabled, mtimeEnabled, matchingMode, batchGap };
+    const value = { ...(activeFolderUri ? { folderUri: activeFolderUri } : { photoUris: activePhotoUris }), sources: photos.map(p => ({ uri: p.uri, size: p.size, modified: p.modified })), moves, needsRescan: [...rescanRequired], offset, sessionClockOverrides, anchorClock, datePairing, gpsMode, renameEnabled, mtimeEnabled, matchingMode, batchGap };
     try {
       setRememberedBatch(persistSelectionWithMutationLocks(localStorage, value));
       const current = new Set(activeFolderUri ? [] : activePhotoUris);
@@ -329,7 +337,7 @@ function App() {
         PhotoBrowser.forgetPhotos({ uris: noLongerUsed }).catch(() => setError('Could not release some previously saved photo access.')).finally(() => setUpdatingAccess(false));
       }
     } catch { setError('Could not save the current photo session.'); }
-  }, [activeFolderUri, activePhotoUris, photos, moves, rescanRequired, offset, anchorClock, datePairing, gpsMode, renameEnabled, mtimeEnabled, matchingMode, batchGap]);
+  }, [activeFolderUri, activePhotoUris, photos, moves, rescanRequired, offset, sessionClockOverrides, anchorClock, datePairing, gpsMode, renameEnabled, mtimeEnabled, matchingMode, batchGap]);
   function importText(text, nativeId = null) {
     if (pendingImportRef.current) throw new Error('Finish the current session import before importing another file.');
     if (nativeId && sessionsRef.current.some(session => session.origin?.sourceId === nativeId)) return true;
@@ -353,7 +361,7 @@ function App() {
         savedBatchText = localStorage.getItem('pme.batch.v1');
         const saved = JSON.parse(savedBatchText || 'null');
         if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
-          clearedBatch = { ...saved, moves: {} };
+          clearedBatch = { ...saved, moves: {}, sessionClockOverrides: {} };
           localStorage.setItem('pme.batch.v1', JSON.stringify(clearedBatch));
         }
       } catch { setError('Could not clear saved assignments. Sessions were not replaced.'); return false; }
@@ -371,7 +379,10 @@ function App() {
     }
     if (result.resetAssignments) {
       if (clearedBatch) setRememberedBatch(clearedBatch);
-      setMoves({}); setZoneSuggestions({}); setZoneConfirmations({});
+      clockResetRevision.current++;
+      invalidateClockReview();
+      setSessionClockOverrides({});
+      replaceMoves({}); setZoneSuggestions({}); setZoneConfirmations({});
       setManual(false); setEditingKey(null);
     }
     setDuplicateReviews(duplicateDiffs(previous, result.duplicates));
@@ -392,6 +403,8 @@ function App() {
     }
     if (refreshed.locallyEdited && !window.confirm('Replace this session and discard its local edits?')) return;
     const next = replaceDuplicate(sessionsRef.current, refreshed);
+    const replaced = sessionsRef.current.find((session, index) => next[index] !== session);
+    if (replaced && !discardSessionClockOverride(replaced)) return;
     sessionsRef.current = next; setSessions(next);
     setDuplicateReviews(old => old.filter(item => item.currentKey !== diff.currentKey));
     setConfirmedLocal(false); setConfirmedZone(false);
@@ -505,6 +518,8 @@ function App() {
     const nextDuration = duration === '' ? null : minutes * 60;
     const startChanged = start !== originalStart.current;
     if (editingKey) {
+      const previous = sessionsRef.current.find(session => sessionKey(session) === editingKey);
+      if (startChanged && previous && !discardSessionClockOverride(previous)) return;
       const updated = sessionsRef.current.map(session => {
         if (sessionKey(session) !== editingKey) return session;
         const gps = nextGps && session.gps?.latitude === lat && session.gps?.longitude === lon ? session.gps : nextGps;
@@ -519,13 +534,29 @@ function App() {
   }
   function removeSession(session) {
     if (!window.confirm('Remove this session from this device?')) return;
+    if (!discardSessionClockOverride(session)) return;
     const key = sessionKey(session);
     const updated = sessionsRef.current.filter(item => sessionKey(item) !== key);
     sessionsRef.current = updated; setSessions(updated);
-    setMoves(old => removeSessionAssignments(old, key));
+    replaceMoves(old => removeSessionAssignments(old, key));
     setZoneSuggestions(old => Object.fromEntries(Object.entries(old).filter(([id]) => id !== key)));
     setZoneConfirmations(old => Object.fromEntries(Object.entries(old).filter(([id]) => id !== key)));
     setConfirmedLocal(false); setConfirmedZone(false);
+  }
+  function discardSessionClockOverride(session) {
+    const key = sessionKey(session);
+    try {
+      const saved = JSON.parse(localStorage.getItem('pme.batch.v1') || 'null');
+      if (saved?.sessionClockOverrides && Object.prototype.hasOwnProperty.call(saved.sessionClockOverrides, key)) {
+        const next = { ...saved, sessionClockOverrides: setSessionClockOverride(saved.sessionClockOverrides, session, '') };
+        localStorage.setItem('pme.batch.v1', JSON.stringify(next));
+        setRememberedBatch(next);
+      }
+    } catch { setError('Could not clear the saved session clock override.'); return false; }
+    clockResetRevision.current++;
+    invalidateClockReview();
+    setSessionClockOverrides(old => Object.prototype.hasOwnProperty.call(old, key) ? setSessionClockOverride(old, session, '') : old);
+    return true;
   }
   function changeSiteZone(value) {
     setSiteZone(value);
@@ -554,8 +585,9 @@ function App() {
       const mutationAtStart = readSourceMutation(localStorage);
       const result = await PhotoBrowser.chooseFolder();
       const remaining = acknowledgeSourceRescan(localStorage, mutationAtStart, result.photos);
+      setSessionClockOverrides({});
       setSelectionMode('folder'); setActivePhotoUris([]);
-      setPhotos(result.photos); setOrphanRaws(result.orphanRaws || []); setOccupiedNames(result.occupiedNames || []); setFolder(result.folder); setMoves(rescanRequiredRef.current.size || remaining.length ? Object.fromEntries(result.photos.map(photo => [photo.uri, ''])) : {}); setOffset('0'); setConfirmedLocal(false); setConfirmedZone(false);
+      setPhotos(result.photos); setOrphanRaws(result.orphanRaws || []); setOccupiedNames(result.occupiedNames || []); setFolder(result.folder); replaceMoves(rescanRequiredRef.current.size || remaining.length ? Object.fromEntries(result.photos.map(photo => [photo.uri, ''])) : {}); setOffset('0'); setConfirmedLocal(false); setConfirmedZone(false);
       setAnchorClock(null);
       setDatePairing(null);
       setActiveFolderUri(result.persisted ? result.folderUri : '');
@@ -579,17 +611,19 @@ function App() {
   }
   function applySelectedPhotos(result, mutationAtStart = null) {
     const remaining = acknowledgeSourceRescan(localStorage, mutationAtStart, result.photos);
-    setSelectionMode('files'); setPhotos(result.photos); setOrphanRaws([]); setOccupiedNames([]); setFolder('Selected photos'); setActiveFolderUri(''); setActivePhotoUris(result.persisted ? result.photos.map(photo => photo.uri) : []); setMoves(rescanRequiredRef.current.size || remaining.length ? Object.fromEntries(result.photos.map(photo => [photo.uri, ''])) : {}); setOffset('0'); setRenameEnabled(false); setConfirmedLocal(false); setConfirmedZone(false);
+    setSessionClockOverrides({});
+    setSelectionMode('files'); setPhotos(result.photos); setOrphanRaws([]); setOccupiedNames([]); setFolder('Selected photos'); setActiveFolderUri(''); setActivePhotoUris(result.persisted ? result.photos.map(photo => photo.uri) : []); replaceMoves(rescanRequiredRef.current.size || remaining.length ? Object.fromEntries(result.photos.map(photo => [photo.uri, ''])) : {}); setOffset('0'); setRenameEnabled(false); setConfirmedLocal(false); setConfirmedZone(false);
     setAnchorClock(null);
     setDatePairing(null);
     setNotice(`${result.photos.length} photo(s) selected${result.skipped ? `; ${result.skipped} file(s) unavailable or unsupported` : ''}. ${result.persisted ? 'Selection can be resumed after restarting.' : 'Access is temporary; select them again after restarting.'}${rescanRequiredRef.current.size || remaining.length ? ' The selected photos start unassigned for review.' : ''} Companion files have not been checked.`);
     setRescanRequired(new Set(remaining));
   }
-  function restoreBatchOptions(batch, allowRename, lockedSources) {
+  function restoreBatchOptions(batch, allowRename, lockedSources, overrides) {
     const savedAnchor = validatedAnchorClock(batch.anchorClock);
     const trustedAnchor = savedAnchor && !lockedSources.has(savedAnchor.photoUri) ? savedAnchor : null;
     const canRestoreOffset = batch.anchorClock == null || trustedAnchor !== null;
     setOffset(canRestoreOffset && typeof batch.offset === 'string' ? batch.offset : '0');
+    setSessionClockOverrides(overrides);
     setAnchorClock(trustedAnchor);
     const pairing = batch.datePairing;
     setDatePairing(pairing && typeof pairing === 'object' && !Array.isArray(pairing) ? {
@@ -609,16 +643,20 @@ function App() {
     if (updatingAccess) return;
     if (!rememberedBatch?.folderUri) return;
     setScanning(true); setError('');
+    const clockRevision = clockResetRevision.current;
     try {
       const mutationAtStart = readSourceMutation(localStorage);
       const result = await PhotoBrowser.resumeFolder({ uri: rememberedBatch.folderUri });
+      if (clockRevision !== clockResetRevision.current) { setNotice('Sessions changed during scanning. Rescan the saved folder again.'); return; }
       const remaining = acknowledgeSourceRescan(localStorage, mutationAtStart, result.photos);
       setSelectionMode('folder'); setActivePhotoUris([]);
       const locked = new Set([...rescanRequiredRef.current, ...(rememberedBatch.needsRescan || []),
         ...sourceMutationUris(mutationAtStart, result.photos), ...remaining]);
-      const restored = lockRescannedSources(restoreMoves(rememberedBatch, result.photos, new Set(sessions.map(sessionKey))), result.photos, locked);
-      setPhotos(result.photos); setOrphanRaws(result.orphanRaws || []); setOccupiedNames(result.occupiedNames || []); setFolder(result.folder); setActiveFolderUri(result.folderUri); setMoves(restored.moves);
-      restoreBatchOptions(rememberedBatch, true, locked);
+      const overrides = restoreSessionClockOverrides(rememberedBatch.sessionClockOverrides, sessionsRef.current);
+      lockChangedSessionClockSources(rememberedBatch, result.photos, overrides, locked);
+      const restored = lockRescannedSources(restoreMoves(rememberedBatch, result.photos, new Set(sessionsRef.current.map(sessionKey))), result.photos, locked);
+      setPhotos(result.photos); setOrphanRaws(result.orphanRaws || []); setOccupiedNames(result.occupiedNames || []); setFolder(result.folder); setActiveFolderUri(result.folderUri); replaceMoves(restored.moves);
+      restoreBatchOptions(rememberedBatch, true, locked, overrides);
       setNotice(restored.dropped ? `${restored.dropped} assignment(s) need review because their sources or sessions changed.` : 'Folder rescanned. Confirm time settings again before matching.');
       setRescanRequired(new Set(remaining));
     } catch (e) { setError(e.message || 'Could not resume folder. Choose it again.'); }
@@ -628,16 +666,20 @@ function App() {
     if (updatingAccess) return;
     if (!Array.isArray(rememberedBatch?.photoUris) || !rememberedBatch.photoUris.length) return;
     setScanning(true); setError('');
+    const clockRevision = clockResetRevision.current;
     try {
       const mutationAtStart = readSourceMutation(localStorage);
       const result = await PhotoBrowser.resumePhotos({ uris: rememberedBatch.photoUris });
+      if (clockRevision !== clockResetRevision.current) { setNotice('Sessions changed during scanning. Rescan the saved photos again.'); return; }
       if (!result.photos.length) throw new Error('Saved photos are unavailable. Select them again or reconnect their storage.');
       const remaining = acknowledgeSourceRescan(localStorage, mutationAtStart, result.photos);
       const locked = new Set([...rescanRequiredRef.current, ...(rememberedBatch.needsRescan || []),
         ...sourceMutationUris(mutationAtStart, result.photos), ...remaining]);
-      const restored = lockRescannedSources(restoreMoves(rememberedBatch, result.photos, new Set(sessions.map(sessionKey))), result.photos, locked);
-      setSelectionMode('files'); setPhotos(result.photos); setOrphanRaws([]); setOccupiedNames([]); setFolder('Selected photos'); setActiveFolderUri(''); setActivePhotoUris(rememberedBatch.photoUris); setMoves(restored.moves);
-      restoreBatchOptions(rememberedBatch, false, locked);
+      const overrides = restoreSessionClockOverrides(rememberedBatch.sessionClockOverrides, sessionsRef.current);
+      lockChangedSessionClockSources(rememberedBatch, result.photos, overrides, locked);
+      const restored = lockRescannedSources(restoreMoves(rememberedBatch, result.photos, new Set(sessionsRef.current.map(sessionKey))), result.photos, locked);
+      setSelectionMode('files'); setPhotos(result.photos); setOrphanRaws([]); setOccupiedNames([]); setFolder('Selected photos'); setActiveFolderUri(''); setActivePhotoUris(rememberedBatch.photoUris); replaceMoves(restored.moves);
+      restoreBatchOptions(rememberedBatch, false, locked, overrides);
       setNotice(`Saved photos rescanned.${result.skipped ? ` ${result.skipped} file(s) unavailable or access expired; select them again if needed.` : ''}${restored.dropped ? ` ${restored.dropped} assignment(s) need review because their sources or sessions changed.` : ''} Companion files have not been checked.`);
       setRescanRequired(new Set(remaining));
     } catch (e) { setError(e.message || 'Could not resume the saved photos.'); }
@@ -653,7 +695,7 @@ function App() {
       const wasActive = activePhotoUris.length > 0 && activePhotoUris.length === rememberedBatch.photoUris.length && activePhotoUris.every(uri => rememberedBatch.photoUris.includes(uri));
       savedPhotoPermissions.current = []; if (wasActive) setActivePhotoUris([]); setRememberedBatch(null);
       if (wasActive || !photos.length) setRescanRequired(new Set());
-      if (wasActive) { setPhotos([]); setOrphanRaws([]); setOccupiedNames([]); setFolder(''); setMoves({}); setConfirmedLocal(false); setConfirmedZone(false); }
+      if (wasActive) { setPhotos([]); setOrphanRaws([]); setOccupiedNames([]); setFolder(''); replaceMoves({}); setSessionClockOverrides({}); setConfirmedLocal(false); setConfirmedZone(false); }
       setNotice('Saved photo selection forgotten. The files were not changed.');
     } catch { setError('Could not forget the saved photo selection or its permissions.'); }
     finally { setScanning(false); }
@@ -668,7 +710,7 @@ function App() {
       const wasActive = activeFolderUri === rememberedBatch.folderUri;
       if (wasActive) setActiveFolderUri(''); setRememberedBatch(null);
       if (wasActive || !photos.length) setRescanRequired(new Set());
-      if (wasActive) { setPhotos([]); setOrphanRaws([]); setOccupiedNames([]); setFolder(''); setMoves({}); setConfirmedLocal(false); setConfirmedZone(false); }
+      if (wasActive) { setPhotos([]); setOrphanRaws([]); setOccupiedNames([]); setFolder(''); replaceMoves({}); setSessionClockOverrides({}); setConfirmedLocal(false); setConfirmedZone(false); }
       setNotice('Saved folder forgotten. The files were not changed.');
     } catch { setError('Could not forget the saved folder or its permission.'); }
     finally { setScanning(false); }
@@ -756,21 +798,40 @@ function App() {
     setOffset('0');
     setNotice('The date shift or anchor photo changed or became unavailable. The anchor clock estimate was cleared.');
   }, [staleAnchorClock]);
-  useEffect(() => { setSnapshot(null); setRechecks({}); setStorageHints(null); }, [photos, sessions, offset, datePairing, alignedDays, staleAnchorClock, confirmedLocal, siteZone, confirmedZone, zoneSuggestions, zoneConfirmations, moves, gpsMode, renameEnabled, occupiedNames, history, baselines, zoneResults, zoneChoices, mtimeEnabled, matchingMode, batchGap]);
-  useEffect(() => { zoneGeneration.current++; setZoneResults({}); setZoneChoices({}); setResolvingZones(false); }, [photos, sessions, offset, datePairing, alignedDays, staleAnchorClock, siteZone, confirmedZone, zoneSuggestions, zoneConfirmations, moves, history, baselines, matchingMode, batchGap]);
-  useEffect(() => { setZoneConfirmations({}); setConfirmedZone(false); }, [photos, offset, datePairing, alignedDays, staleAnchorClock, history, baselines]);
-  const zoneBatchRevision = useMemo(() => crypto.randomUUID(), [photos, offset, datePairing, alignedDays, staleAnchorClock, history, baselines]);
+  useEffect(() => { setSnapshot(null); setRechecks({}); setStorageHints(null); }, [photos, sessions, offset, sessionClockOverrides, datePairing, alignedDays, staleAnchorClock, confirmedLocal, siteZone, confirmedZone, zoneSuggestions, zoneConfirmations, moves, gpsMode, renameEnabled, occupiedNames, history, baselines, zoneResults, zoneChoices, mtimeEnabled, matchingMode, batchGap]);
+  useEffect(() => { zoneGeneration.current++; setZoneResults({}); setZoneChoices({}); setResolvingZones(false); }, [photos, sessions, offset, sessionClockOverrides, datePairing, alignedDays, staleAnchorClock, siteZone, confirmedZone, zoneSuggestions, zoneConfirmations, moves, history, baselines, matchingMode, batchGap]);
+  const hasClockOverrides = Object.keys(sessionClockOverrides).length > 0;
+  const clockOverrideMoves = hasClockOverrides ? moves : null;
+  const clockOverrideGrouping = hasClockOverrides ? `${matchingMode}/${batchGap}` : '';
+  const zoneBatchRevision = useMemo(() => crypto.randomUUID(), [photos, offset, sessionClockOverrides, clockOverrideMoves, clockOverrideGrouping, datePairing, alignedDays, staleAnchorClock, history, baselines]);
+  useEffect(() => { setZoneConfirmations({}); setConfirmedZone(false); }, [zoneBatchRevision]);
   const batchZoneConfirmed = confirmedZone && confirmedZoneRevision === zoneBatchRevision;
   const zoneForSession = session => session ? effectiveSessionZone(session, zoneSuggestions[sessionKey(session)], zoneConfirmations[sessionKey(session)], { zone: siteZone, confirmed: batchZoneConfirmed, revision: zoneBatchRevision }) : { zone: '', confirmed: false, source: 'none' };
   const hasConfirmedPhotoZone = sessions.some(session => zoneForSession(session).confirmed);
-  function updateDatePairing(pairing) {
-    // Drop in-flight results before the effects clear the previous review.
+  function invalidateClockReview(renewZoneConfirmations = true) {
     zoneGeneration.current++;
     draftGeneration.current++;
+    originalGeneration.current++;
     snapshotRef.current = null;
     setSnapshot(null);
+    setZoneResults({});
+    setZoneChoices({});
+    setResolvingZones(false);
+    if (renewZoneConfirmations) {
+      setZoneConfirmations({});
+      setConfirmedZone(false);
+    }
     setBatchSelection([]);
     setBatchReview(null);
+    setDraftReopened({});
+  }
+  function updateSessionClock(session, value) {
+    if (scanning || draftOperationBusy()) return;
+    invalidateClockReview();
+    setSessionClockOverrides(old => setSessionClockOverride(old, session, value));
+  }
+  function updateDatePairing(pairing) {
+    invalidateClockReview();
     setConfirmedLocal(false);
     setDatePairing(pairing);
     if (anchorClock) {
@@ -786,12 +847,13 @@ function App() {
     : { results: new Map(), thresholds: new Map() }, [photos, photoFacts, alignedDays, pairingIncomplete, seconds, usableOffset, windows, matchingMode, gapValid, gapValue]);
   const photoViews = useMemo(() => new Map(photos.map(photo => {
     const { baseline, baselineSource } = photoFacts.get(photo);
-    const corrected = !pairingIncomplete && baseline && usableOffset ? alignWallTime(baseline, alignedDays ?? 0, seconds) : null;
-    const suggestion = corrected ? matchingMode === 'sequence' ? sequence.results.get(photo.uri) || { status: 'unassigned' } : suggestRelativeAssignment(corrected, windows) : { status: 'unassigned' };
+    const groupingTime = !pairingIncomplete && usableOffset ? alignWallTime(baseline, alignedDays ?? 0, seconds) : null;
+    const suggestion = groupingTime ? matchingMode === 'sequence' ? sequence.results.get(photo.uri) || { status: 'unassigned' } : suggestRelativeAssignment(groupingTime, windows) : { status: 'unassigned' };
     const requested = Object.prototype.hasOwnProperty.call(moves, photo.uri) ? moves[photo.uri] : (suggestion.status === 'suggested' ? suggestion.sessionId : '');
     const chosen = !pairingIncomplete && sessionLookup.has(requested) ? requested : '';
-    return [photo, { baseline, corrected, suggestion, chosen, baselineSource }];
-  })), [photos, photoFacts, usableOffset, alignedDays, pairingIncomplete, seconds, matchingMode, sequence, windows, moves, sessionLookup]);
+    const { corrected, override } = assignedCaptureTime(baseline, alignedDays ?? 0, usableOffset ? seconds : null, chosen, sessionClockOverrides);
+    return [photo, { baseline, groupingTime, corrected, override, suggestion, chosen, baselineSource }];
+  })), [photos, photoFacts, usableOffset, alignedDays, pairingIncomplete, seconds, sessionClockOverrides, matchingMode, sequence, windows, moves, sessionLookup]);
   const photoView = photo => photoViews.get(photo);
   function saveBaseline(photo) {
     const draft = baselineDrafts[photo.uri] || {};
@@ -826,6 +888,10 @@ function App() {
   const selectedPhoto = photoLookup.get(selectedPhotoUri);
   const selectedView = selectedPhoto ? photoView(selectedPhoto) : null;
   const assignmentPaused = scanning || updatingAccess || draftWorking || Boolean(pendingSourceMutation.current && !pendingSourceMutation.current.settled);
+  const assignmentRevision = useMemo(() => Symbol(), [photos, sessions, rescanRequired, history, baselines]);
+  useEffect(() => {
+    setAssignments(current => current.revision === null || current.revision === assignmentRevision ? current : assignmentState(current.moves));
+  }, [assignmentRevision]);
   function canChangeAssignment(photo) {
     return photoLookup.get(photo.uri) === photo && !pairingIncomplete && !assignmentPaused &&
       !draftOperationBusy() && !ownSourceMutation.current && !(pendingSourceMutation.current && !pendingSourceMutation.current.settled) &&
@@ -834,7 +900,7 @@ function App() {
   function reassignPhoto(photo, target, origin) {
     if (!canChangeAssignment(photo) || target === origin || photoView(photo).chosen !== origin ||
       (target !== '' && !sessionLookup.has(target))) return false;
-    setMoves(old => ({ ...old, [photo.uri]: target }));
+    changeAssignment(photo, target);
     return true;
   }
   function dropPhoto(photo, target, origin) {
@@ -843,12 +909,27 @@ function App() {
     setNotice(`Moved ${photo.name} to ${entry ? sessionLabel(entry.session, entry.index) : 'Unassigned'}.`);
   }
   function resetAssignment(photo) {
-    if (!canChangeAssignment(photo)) return;
-    setMoves(old => {
-      const next = { ...old };
-      delete next[photo.uri];
-      return next;
-    });
+    if (!canChangeAssignment(photo) || !Object.prototype.hasOwnProperty.call(moves, photo.uri)) return;
+    changeAssignment(photo, undefined);
+  }
+  function changeAssignment(photo, target) {
+    invalidateClockReview(hasClockOverrides);
+    setAssignments(current => recordAssignment(current, assignmentRevision, photo.uri, target));
+  }
+  function availableAssignmentChange(direction) {
+    const entry = nextAssignmentChange(assignments, assignmentRevision, direction);
+    const photo = entry && photoLookup.get(entry.uri);
+    if (!photo || !canChangeAssignment(photo)) return null;
+    if ([entry.before, entry.after].some(target => target && !sessionLookup.has(target))) return null;
+    return { entry, photo };
+  }
+  function replayAssignmentChange(direction) {
+    const available = availableAssignmentChange(direction);
+    if (!available) return;
+    const { entry, photo } = available;
+    invalidateClockReview(hasClockOverrides);
+    setAssignments(current => replayAssignment(current, assignmentRevision, direction, entry));
+    setNotice(`Assignment ${direction === 'undo' ? 'undone' : 'redone'} for ${photo.name}.`);
   }
   const noActivePhotos = !photos.length && !activeFolderUri && !activePhotoUris.length;
   const canRescanFolder = Boolean(rememberedBatch?.folderUri && (activeFolderUri === rememberedBatch.folderUri || noActivePhotos));
@@ -868,7 +949,9 @@ function App() {
       const view = photoView(photo);
       const entry = view.chosen === '' ? null : sessionLookup.get(view.chosen);
       const session = entry?.session || null, zone = zoneForSession(session);
-      return { photo, session, corrected: view.corrected, baseline: baselineForPhoto(photo, baselines[photo.uri]), assignment: session ? sessionLabel(session, entry.index) : null, zoneResolution: zoneResults[photo.uri]?.zone === zone.zone ? zoneResults[photo.uri] : null, siteZone: zone.zone, zoneConfirmed: zone.confirmed, chosenInstant: zoneChoices[photo.uri] };
+      const clockOverride = sessionClockOverrides[view.chosen] ? { seconds: view.override, batchSeconds: usableOffset ? seconds : null } : null;
+      const zoneResult = zoneResults[photo.uri];
+      return { photo, session, corrected: view.corrected, clockOverride, baseline: baselineForPhoto(photo, baselines[photo.uri]), assignment: session ? sessionLabel(session, entry.index) : null, zoneResolution: zoneResult?.zone === zone.zone && zoneResult.wallTime === view.corrected ? zoneResult : null, siteZone: zone.zone, zoneConfirmed: zone.confirmed, chosenInstant: zoneChoices[photo.uri] };
     });
     const estimates = renameEnabled ? estimateRenames(items, occupiedNames) : {};
     setSnapshot(createReviewSnapshot(items.map(item => ({ ...item, renameEstimate: estimates[item.photo.uri] })), gpsMode, { zoneConfirmed: batchZoneConfirmed, mtimeEnabled, renameEnabled }));
@@ -884,6 +967,7 @@ function App() {
   }
   function requireRescan(uris, notice) {
     if (!uris.size) return;
+    setAssignments(current => current.revision === null ? current : assignmentState(current.moves));
     setRescanRequired(old => new Set([...old, ...uris]));
     setBaselines(old => Object.keys(old).some(uri => uris.has(uri)) ? Object.fromEntries(Object.entries(old).filter(([uri]) => !uris.has(uri))) : old);
     setConfirmedZone(false);
@@ -1178,9 +1262,9 @@ function App() {
       if (generation !== zoneGeneration.current) return;
       const view = photoView(photo), session = sessionLookup.get(view.chosen)?.session;
       const zone = zoneForSession(session), wallTime = view.corrected;
-      if (!wallTime || !zone.confirmed) { next[photo.uri] = { status: 'unavailable', candidates: [], zone: zone.zone }; continue; }
-      try { next[photo.uri] = { ...await PhotoBrowser.resolveWallTime({ wallTime, zone: zone.zone, confirmed: true }), zone: zone.zone }; }
-      catch { next[photo.uri] = { status: 'invalid', candidates: [], zone: zone.zone }; }
+      if (!wallTime || !zone.confirmed) continue;
+      try { next[photo.uri] = { ...await PhotoBrowser.resolveWallTime({ wallTime, zone: zone.zone, confirmed: true }), zone: zone.zone, wallTime }; }
+      catch { next[photo.uri] = { status: 'invalid', candidates: [], zone: zone.zone, wallTime }; }
     }
     if (generation === zoneGeneration.current) { setZoneResults(next); setResolvingZones(false); }
   }
@@ -1254,6 +1338,20 @@ function App() {
         <label>Camera clock error in seconds<input type="number" step="1" value={clockOffset} aria-describedby="camera-clock-help" onChange={e => { setOffset(e.target.value); setAnchorClock(null); setConfirmedZone(false); }}/></label>
         <small id="camera-clock-help">Additional error after date alignment. Leave at 0 to keep the original time of day. A positive value moves the capture time earlier.</small>
         <details onToggle={e => setAnchorExpanded(e.currentTarget.open)}><summary>Estimate from an anchor photo</summary><p>Choose a photo and enter its independently known actual local time. This estimates the additional clock error in whole seconds using the current date alignment. Changing the date alignment or the anchor photo's baseline clears an applied estimate.</p>{anchorExpanded && <label>Anchor photo<select value={anchorUri} onChange={e => setAnchorUri(e.target.value)}><option value="">Choose a photo</option>{photos.map(photo => <option key={photo.uri} value={photo.uri}>{photo.name}</option>)}</select></label>}{anchorPhoto && <p>Camera time used: {anchorBaseline || 'unavailable'} · {photoView(anchorPhoto).baselineSource}</p>}<label>Actual local time (YYYY-MM-DD HH:MM:SS)<input type="text" placeholder="2024-01-01 23:59:00" value={anchorActual} onChange={e => setAnchorActual(e.target.value)}/></label><p>{pairingIncomplete ? 'Complete date pairing to estimate the additional clock error.' : anchorEstimate === null ? 'Select a photo with an available camera time and enter the actual local time including seconds.' : `Estimated additional camera error: ${anchorEstimate} seconds`}</p><button type="button" disabled={anchorEstimate === null} onClick={() => { setOffset(String(anchorEstimate)); setAnchorClock({ dayShift: alignedDays, photoUri: anchorUri, baseline: anchorBaseline }); setConfirmedZone(false); }}>Use this estimate</button></details>
+        {sessions.length > 0 && <details className="session-clock"><summary>Session camera clock overrides{hasClockOverrides ? ` · ${Object.keys(sessionClockOverrides).length} set` : ''}</summary>
+          <p id="session-clock-help">Leave blank to use the batch error. Enter whole seconds after date alignment. Positive values move capture times earlier and negative values move them later. Automatic grouping uses the batch clock. Each override applies after a photo has a session assignment.</p>
+          {sessions.map((session, index) => {
+            const key = sessionKey(session);
+            const value = sessionClockOverrides[key]?.value ?? '';
+            const override = sessionClockSeconds(value);
+            const invalid = value !== '' && override === null;
+            const statusId = `session-clock-status-${index}`;
+            return <div key={key}>
+              <label>{sessionLabel(session, index)} · Clock error in seconds<input type="text" value={value} placeholder="Use batch error" disabled={scanning || draftWorking} aria-invalid={invalid} aria-describedby={`session-clock-help ${statusId}`} onChange={e => updateSessionClock(session, e.target.value)}/></label>
+              <small id={statusId} className={invalid ? 'error' : undefined}>{invalid ? 'Enter a signed whole number of seconds or leave blank. Photos in this session need a valid value before drafting.' : override !== null && usableOffset && override !== seconds ? `This differs from the batch error of ${seconds} s.` : ''}</small>
+            </div>;
+          })}
+        </details>}
         <label className="check"><input type="checkbox" checked={confirmedLocal} onChange={e => setConfirmedLocal(e.target.checked)}/> I have checked the imported local session times for this batch.</label>
         <div className="site-zone-controls">
           <label>Batch site IANA timezone (optional)<input placeholder="Asia/Hong_Kong" value={siteZone} onChange={e => changeSiteZone(e.target.value)}/></label>
@@ -1267,6 +1365,10 @@ function App() {
       </div>
       {sessions.length > 0 && !pairingIncomplete && !assignmentPaused && photos.some(photo => !rescanRequired.has(photo.uri)) &&
         <p className="photo-drag-help">Drag a photo by its handle to a session or Unassigned, or open its thumbnail and choose an assignment.</p>}
+      {sessions.length > 0 && <div className="actions" role="group" aria-label="Assignment history">
+        <button type="button" disabled={!availableAssignmentChange('undo')} onClick={() => replayAssignmentChange('undo')}>Undo assignment</button>
+        <button type="button" disabled={!availableAssignmentChange('redo')} onClick={() => replayAssignmentChange('redo')}>Redo assignment</button>
+      </div>}
       <PhotoAssignmentDrag onDrop={dropPhoto}>{startDrag => groups.map(group => <details className="photo-group" data-photo-group={group.key} key={group.key} open={group.key === '' || grouped.get(group.key).length > 0}>
         <summary>{group.label} · {grouped.get(group.key).length}</summary>
         <PhotoGrid items={grouped.get(group.key)} selected={selectedPhotoUri} label={group.label} startDrag={startDrag} canDrag={photo => sessions.length > 0 && canChangeAssignment(photo)} onSelect={uri => { if (selectedPhotoUri === uri) photoDetailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }); else setSelectedPhotoUri(uri); }}/>
@@ -1277,7 +1379,8 @@ function App() {
         const matchedWindow = windows.find(item => item.id === v.chosen);
         const selectedSession = sessions.find(item => sessionKey(item) === v.chosen);
         const activeZone = zoneForSession(selectedSession);
-        const activeZoneResult = activeZone.confirmed && zoneResults[photo.uri]?.zone === activeZone.zone ? zoneResults[photo.uri] : null;
+        const zoneResult = zoneResults[photo.uri];
+        const activeZoneResult = activeZone.confirmed && zoneResult?.zone === activeZone.zone && zoneResult.wallTime === v.corrected ? zoneResult : null;
         const time = v.corrected ? wallTimeNanoseconds(v.corrected) : null;
         const outside = matchingMode === 'clock' && manualMove && matchedWindow && time !== null && (time < matchedWindow.startNs - 900_000_000_000n || time > matchedWindow.endNs + 900_000_000_000n);
         return <section className="photo-detail" ref={photoDetailRef} aria-label="Selected photo details" aria-live="polite">
@@ -1287,7 +1390,8 @@ function App() {
             {photo.gpsWarning && <span>{photo.gpsWarning}</span>}
             {(photo.cameraMake || photo.cameraModel) && <span>Camera: {[photo.cameraMake, photo.cameraModel].filter(Boolean).join(' ')}</span>}
             {photo.captureTime && photo.digitizedTime && photo.captureTime !== photo.digitizedTime && <span>EXIF digitized time differs: {photo.digitizedTime} · review required</span>}
-            <span>Clock estimate ({v.baselineSource}): {v.corrected || 'unknown'}</span>
+            <span>{v.chosen ? 'Clock estimate' : 'Grouping time estimate'} ({v.baselineSource}): {(v.chosen ? v.corrected : v.groupingTime) || 'unavailable'}</span>
+            {sessionClockOverrides[v.chosen] && <span>{v.override === null ? 'Check the batch and session camera clock errors.' : `Session camera clock error: ${v.override} s.`}</span>}
             {activeZoneResult?.status === 'unique' && <span>Site offset ({activeZone.zone}): {offsetLabel(activeZoneResult.candidates[0].offsetMinutes)}.</span>}
             {activeZoneResult?.status === 'gap' && <span>This wall time does not exist in the confirmed zone. Choose a valid time before editing.</span>}
             {activeZoneResult?.status === 'ambiguous' && <label>Repeated wall time: choose an offset <select value={zoneChoices[photo.uri] || ''} onChange={e => setZoneChoices(old => ({ ...old, [photo.uri]: e.target.value }))}><option value="">Choose an occurrence</option>{activeZoneResult.candidates.map(candidate => <option key={candidate.epochMillis} value={String(candidate.epochMillis)}>{offsetLabel(candidate.offsetMinutes)}</option>)}</select></label>}
