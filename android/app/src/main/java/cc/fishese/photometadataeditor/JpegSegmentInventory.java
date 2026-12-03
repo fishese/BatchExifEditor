@@ -22,6 +22,9 @@ final class JpegSegmentInventory {
         return true;
     }
     static List<String> inspect(InputStream source) throws Exception {
+        return inspect(source, false, false);
+    }
+    static List<String> inspect(InputStream source, boolean checkDescription, boolean checkCaptureTime) throws Exception {
         if (source == null) throw new IllegalArgumentException("Missing JPEG");
         InputStream in = new BufferedInputStream(source, 8192); if (read(in) != 255 || read(in) != 216) throw new IOException("Not a JPEG");
         List<String> result = new ArrayList<>(); int exif = 0, xmp = 0, segments = 0; long total = 0;
@@ -37,6 +40,8 @@ final class JpegSegmentInventory {
             if (marker == 225 && starts(payload, EXIF)) { if (++exif > 1) throw new IOException("Multiple EXIF segments"); continue; }
             if (marker == 225 && starts(payload, XMP)) { if (++xmp > 1) throw new IOException("Multiple XMP segments"); continue; }
             if (marker == 225 && starts(payload, EXTENDED)) throw new IOException("Extended XMP requires review");
+            if (marker == 237 && (checkDescription || checkCaptureTime))
+                IptcEditConflictGuard.check(payload, checkDescription, checkCaptureTime);
             if (marker >= 224 && marker <= 239 || marker == 254) {
                 StringBuilder hex = new StringBuilder(); for (byte b : MessageDigest.getInstance("SHA-256").digest(payload)) hex.append(String.format(Locale.ROOT, "%02x", b & 255));
                 result.add(marker + ":" + payload.length + ":" + hex);

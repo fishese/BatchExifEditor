@@ -38,7 +38,7 @@ try {
   const size = /Original backup file: (\d+) bytes/.exec(text);
   if (!size || Number(size[1]) <= 0) throw new Error('Backup file size missing');
   if (!(await evaluate(`document.body.textContent.includes('Original backup files: ${size[1]} bytes')`))) throw new Error('Backup storage total differs');
-  for (const part of ['Original camera time: 2025:04:13 09:00:00.123', 'Prepared EXIF capture time: 2025:04:13 08:59:50.123', 'GPS: Keep existing', 'XMP description: Synthetic UI recovery', 'Filename: keep existing']) {
+  for (const part of ['Original camera time: 2025:04:13 09:00:00.123', 'Prepared EXIF capture time: 2025:04:13 08:59:50.123', 'EXIF GPS: Keep existing', 'XMP description: Synthetic UI recovery', 'Filename: keep existing']) {
     if (!text.includes(part)) throw new Error(`Prepared detail missing: ${part}`);
   }
   console.log('Prepared time, location, description and filename details rendered');

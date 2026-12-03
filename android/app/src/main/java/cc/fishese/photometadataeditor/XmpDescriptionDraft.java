@@ -41,6 +41,9 @@ final class XmpDescriptionDraft {
         builder.setEntityResolver((publicId, systemId) -> { throw new org.xml.sax.SAXException("External entities forbidden"); });
         return builder.parse(new InputSource(new StringReader(packet)));
     }
+    static void requireWellFormed(String packet) throws Exception {
+        if (packet != null && !packet.isEmpty()) parse(packet);
+    }
     static void requireNoAlternateDescription(String packet) throws Exception {
         if (packet == null || packet.isEmpty()) return;
         Document doc = parse(packet);
@@ -70,35 +73,6 @@ final class XmpDescriptionDraft {
             for (int j = 0; j < namespaces.length; j++) for (String name : names[j])
                 require(!tag(element, namespaces[j], name) && !element.hasAttributeNS(namespaces[j], name), "Alternate capture time requires review");
         }
-    }
-    static void requireNoAlternateLocation(String packet) throws Exception {
-        if (packet == null || packet.isEmpty()) return;
-        Document doc = parse(packet);
-        NodeList elements = doc.getElementsByTagName("*");
-        for (int i = 0; i < elements.getLength(); i++) {
-            Element element = (Element) elements.item(i);
-            require(!alternateLocation(element.getNamespaceURI(), element.getLocalName()), "Alternate location requires review");
-            NamedNodeMap attributes = element.getAttributes();
-            for (int j = 0; j < attributes.getLength(); j++) {
-                Node attribute = attributes.item(j);
-                require(!alternateLocation(attribute.getNamespaceURI(), attribute.getLocalName()), "Alternate location requires review");
-            }
-        }
-    }
-    private static boolean alternateLocation(String namespace, String name) {
-        if ("http://ns.adobe.com/exif/1.0/".equals(namespace) && name != null && name.startsWith("GPS")) {
-            // Old-fix altitude, time, datum, destination and quality fields cannot
-            // be validated against replacement coordinates. Match expanded XML
-            // names, including future GPS properties, rather than a prefix.
-            // Version and recorded camera direction are deliberately preserved.
-            return !name.equals("GPSVersionID") && !name.equals("GPSImgDirection") && !name.equals("GPSImgDirectionRef");
-        }
-        if ("http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/".equals(namespace))
-            return "Location".equals(name) || "CountryCode".equals(name);
-        if ("http://iptc.org/std/Iptc4xmpExt/2008-02-29/".equals(namespace))
-            return "LocationShown".equals(name) || "LocationCreated".equals(name);
-        return "http://ns.adobe.com/photoshop/1.0/".equals(namespace)
-            && ("City".equals(name) || "State".equals(name) || "Country".equals(name));
     }
     private static String serialize(Document doc) throws Exception {
         TransformerFactory factory = TransformerFactory.newInstance(); factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);

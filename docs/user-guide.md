@@ -1,6 +1,6 @@
 # Photo Metadata Editor: initial JPEG editing guide
 
-Prepared against the implementation on 2026-12-04. The write-enabled internal candidate version 6 is installed on the target phone. Version 2 passed scoped synthetic folder and individual-selection edit and restore checks; version 3 passed focused XMP tests on the phone. Later date-pairing, device-timezone and drag-reassignment controls were checked on an emulator, and version 5 passed a focused synthetic date-correction staging check on the phone; version 6 has not repeated the complete phone write. Ordinary builds keep original-photo writing disabled; the internal candidate exposes the Apply workflow below. This guide does not establish support for every device or provider.
+Prepared against the implementation on 2026-12-04. The write-enabled internal candidate version 7 is installed on the target phone. Version 2 passed scoped synthetic folder and individual-selection edit and restore checks. Version 7 passed focused GPS replacement and broader private-staging tests on the phone, but has not repeated the complete phone write. Ordinary builds keep original-photo writing disabled; the internal candidate exposes the Apply workflow below. This guide does not establish support for every device or provider.
 
 ## Before starting
 
@@ -20,8 +20,8 @@ To move a photo directly, drag the handle in the thumbnail's top-right corner an
 
 ## Review and Apply
 
-1. Under **Review changes**, select the GPS policy: keep existing GPS, or replace it with assigned session coordinates where available. A nonempty session description proposes replacement of the XMP default-language description; an empty description keeps the existing description.
-2. Choose **Create review snapshot**. This is an estimate. Check assignments, capture time, timezone/offset, GPS, description and warnings. Filename and file-modification-time options show estimates only. **Check storage** is advisory. Android can hide existing GPS; an unavailable preview value does not mean no GPS exists.
+1. Under **Review changes**, choose **Replace EXIF GPS with session coordinates** or **Keep existing EXIF GPS**. Replacement requires valid coordinates from the assigned session. Other location fields may still show earlier values. A nonempty session description proposes replacement of the XMP default-language description; an empty description keeps the existing description.
+2. Choose **Create review snapshot**. This is an estimate. Check assignments, capture time, timezone/offset, EXIF GPS, description and warnings. Filename and file-modification-time options show estimates only. **Check storage** is advisory. Android can hide existing EXIF GPS coordinates from the preview.
 3. Choose **Check original photo access** and grant the requested photo and photo-location permissions. The app fingerprints complete original streams. **Recheck fingerprints** can detect later byte changes; a matching fingerprint is neither a backup nor continuing proof of an unchanged file. If a rescan is required, rescan, review assignments and confirm settings again.
 4. Choose **Prepare drafts for assigned photos**. This creates verified private backups and working copies and verifies the proposed edits without applying them to shared photos. Read each result and any preservation warning. Unsupported or conflicting metadata can block a photo.
 5. In saved private drafts, use **Check again**, tick **Include in batch review** for the desired drafts, then **Review selected drafts** (up to 256). Inspect the exact prepared changes, no-change results and warnings. On a write-enabled build, choose **Apply reviewed edits** and confirm.
@@ -29,7 +29,9 @@ To move a photo directly, drag the handle in the thumbnail's top-right corner an
 
 ## What changes
 
-Supported prepared edits correct EXIF capture time and its historical timezone offset, update a matching digitization time where supported, keep or replace GPS, and write a Unicode XMP default-language description plus the app's original-baseline/edit provenance. Repeat edits use the retained original baseline rather than repeatedly subtracting from the corrected capture time. Conflicting history requires review.
+Supported prepared edits correct EXIF capture time and its historical timezone offset, update a matching digitization time where supported, and write a Unicode XMP default-language description plus the app's original-baseline/edit provenance. Repeat edits use the retained original baseline rather than repeatedly subtracting from the corrected capture time. Conflicting history requires review.
+
+GPS replacement writes EXIF latitude, longitude and hemisphere references even if the photo has other location values. Additional EXIF GPS fields and locations in XMP or IPTC can still show earlier values. If the assigned session lacks valid coordinates or you choose **Keep existing EXIF GPS**, the app keeps the photo's existing coordinates.
 
 JPEG and ORF filenames stay unchanged; ORF contents are not edited. There is no deliberate filesystem modification-time correction. Saving or restoring JPEG bytes can change the file's modified date. Image content and unrelated metadata are checked during staging; unsupported preservation or conflicting metadata blocks the photo rather than promising universal metadata support.
 

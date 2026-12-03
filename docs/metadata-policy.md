@@ -6,13 +6,14 @@ The internal candidate supports confirmed original-file writes for the documente
 | --- | --- |
 | EXIF capture time and subseconds | Calculate from a verified first baseline; reconcile all supported equivalent capture timestamps, or block. Preserve precision. |
 | Offset tags | Write a historic offset only after the user confirms the relevant site zone or numeric offset for the corrected date. Resolve DST gaps and overlaps explicitly; do not silently retain stale offsets. |
-| EXIF, XMP and IPTC GPS | `replace` only with valid assigned coordinates; `keep` otherwise. Synchronize supported equivalents or block unresolved contradictions. |
-| XMP description and provenance | Merge by namespace; retain unrelated namespaces, existing language alternatives and third-party `xmpMM:PreservedFileName`. Block unsupported, ambiguous, dual-location or malformed packets. |
+| EXIF GPS coordinates | `replace` writes latitude, longitude and hemisphere references from valid assigned coordinates. With `keep` or no valid assigned coordinates, preserve existing EXIF GPS. |
+| Other location fields | Preserve existing values, including additional EXIF GPS fields and any XMP and IPTC locations. A location discrepancy can remain after replacement. |
+| XMP description and provenance | Merge by namespace; retain unrelated namespaces, existing language alternatives and third-party `xmpMM:PreservedFileName`. Block unsupported, ambiguous, multiply located or malformed XMP packets. |
 | IPTC and unknown EXIF tags | Preserve unrelated tags; block when the engine cannot preserve or safely synchronize relevant values. |
 | MakerNotes, embedded previews, ICC, coded image and trailer | Verify before and after on test copies; a changed or missing required component blocks the file. Offsets may move, but their referenced bytes must remain intact. |
 | Companion ORF | Pair-safe journaled rename or no rename; never edit ORF contents. |
 
-The installed version-code-3 candidate also treats an XMP APP1 segment with no XML as malformed, including empty, terminator-only and BOM-only payloads. A valid XML packet with a single trailing NUL remains supported. This guard was not present in the earlier version-code-2 candidate; see the dated status record for focused phone and emulator results.
+The installed candidate retains the version-code-3 guard that treats an XMP APP1 segment with no XML as malformed, including empty, terminator-only and BOM-only payloads. A valid XML packet with a single trailing NUL remains supported. This guard was not present in the earlier version-code-2 candidate; see the dated status record for focused phone and emulator results.
 
 If image-dimension tags were absent, the user accepts adding them when they match the encoded JPEG frame. An audit must compare any added IFD0 width or height to independently read frame dimensions. Existing dimension values must not be silently changed.
 
@@ -36,6 +37,4 @@ AndroidX ExifInterface 1.4.2 converts XMP strings through ASCII, so writing raw 
 
 The combined timezone/GPS/description experiment now checks the requested GPS and description policies before changing its staged test copy. Synthetic alternate-location fixtures exercise EXIF altitude, IPTC city and XMP city; each must be rejected byte-for-byte unchanged. Metadata reads explicitly request ExifTool's warning and error tags and reject reported diagnostics; a synthetic JPEG with a structurally valid EXIF directory but an invalid metadata offset tests that rejection. This does not establish that every warning or every metadata container is detected, or that write-time diagnostics and final-file preservation are fully covered.
 
-The native combined-draft path now enforces the same narrow EXIF GPS replacement matrix before modifying its private copy and again during verification. Existing GPS fields other than version, coordinates and camera direction require review; the keep path does not invoke this restriction. Synthetic tests cover altitude, fix time and preservation of allowed direction/version. This does not establish complete detection of every possible alternate metadata container.
-
-For GPS replacement, the native XMP guard checks expanded XML names, regardless of prefix, and rejects EXIF-namespace GPS fix details other than version and recorded camera direction, as well as IPTC Core location/country code and the previously listed structured location fields. GPS keep does not apply this restriction. Unrecognized opaque or maker-specific location data may still require separate review.
+The main app's EXIF GPS replacement uses the assigned session's coordinates even if the photo also has GPS fix details or differing XMP or IPTC location values. Draft verification still checks the written EXIF coordinates and references and checks preservation of other metadata. The November 26 native GPS restrictions described in the status record apply to earlier builds. [Recorded test evidence](m0a-status.md)

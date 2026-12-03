@@ -134,7 +134,7 @@ try {
     const row = `(${inventory}).find(r=>r.querySelector('strong')?.textContent===${JSON.stringify(name)})`;
     await evaluate(`[...(${row}).querySelectorAll('button')].find(b=>b.textContent==='Check again').click()`);
     await wait(`(${row}).textContent.includes('Original and private copies checked')`, 'Prepared copies did not independently reopen');
-    await check(`${JSON.stringify(['Prepared EXIF capture time: 2026:02:23 23:59:55.123', 'Asia/Singapore', '+08:00', 'GPS: Replace with -12.345678, -45.123456', 'XMP description: Synthetic phone UI test', 'Filename: keep existing'])}.every(t=>(${row}).textContent.includes(t))`, 'Prepared metadata differs from real UI request');
+    await check(`${JSON.stringify(['Prepared EXIF capture time: 2026:02:23 23:59:55.123', 'Asia/Singapore', '+08:00', 'EXIF GPS: Replace with -12.345678, -45.123456', 'Other location fields may still show earlier values.', 'XMP description: Synthetic phone UI test', 'Filename: keep existing'])}.every(t=>(${row}).textContent.includes(t))`, 'Prepared metadata differs from real UI request');
   }
   await check(`${onlyTwo} && !localStorage.getItem('pme.sourceMutation.v1') && !document.querySelector('[aria-label="Batch results"]')`, 'Preparation must leave no write operation or extra assignment');
   console.log('Passed real manual-session, exact two-photo assignment, review, original access, Prepare drafts and reopened metadata checks. Third synthetic JPEG and all other folder photos remain unassigned; Apply was never clicked.');

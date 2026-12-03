@@ -129,6 +129,23 @@ test('snapshot shows invalid photo and session GPS warnings without inventing co
   assert.match(createReviewSnapshot([{ photo, session: null }], 'keep').files[0].warnings.join(' '), /Existing GPS coordinates/);
 });
 
+test('snapshot explains why replacing EXIF GPS keeps it when the assigned session lacks coordinates', () => {
+  const gps = { latitude: -12, longitude: 45 };
+  const photo = { gps };
+  const [missing, invalid, unassigned] = createReviewSnapshot([
+    { photo, session: {} },
+    { photo, session: { gps: { latitude: 91, longitude: 0 } } },
+    { photo, session: null },
+  ], 'replace').files;
+  for (const file of [missing, invalid]) {
+    assert.equal(file.gpsAction, 'keep');
+    assert.deepEqual(file.proposedGps, gps);
+    assert.ok(file.warnings.includes('Assigned session has no usable coordinates'));
+  }
+  assert.ok(!unassigned.warnings.includes('Assigned session has no usable coordinates'));
+  assert.ok(!createReviewSnapshot([{ photo, session: {} }], 'keep').files[0].warnings.includes('Assigned session has no usable coordinates'));
+});
+
 test('snapshot keeps rename estimates clearly provisional and unassigned files unchanged', () => {
   const photo = { uri: 'a', name: 'a.jpg', size: 10, modified: 1, companion: 'ORF candidate', companionName: 'a.ORF' };
   const estimate = { status: 'planned', jpeg: 'IMG_20240101_120000_002.jpg', raw: 'IMG_20240101_120000_002.ORF', collisionCount: 1 };

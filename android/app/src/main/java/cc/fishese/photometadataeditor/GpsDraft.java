@@ -3,7 +3,7 @@ package cc.fishese.photometadataeditor;
 import androidx.exifinterface.media.ExifInterface;
 import java.io.IOException;
 
-/** Requested GPS replacement for a private draft. A null request means keep. */
+/** Requested EXIF coordinate replacement for a private draft. A null request means keep. */
 final class GpsDraft {
     final double latitude, longitude;
 
@@ -15,11 +15,6 @@ final class GpsDraft {
         this.longitude = longitude == 0 ? 0 : longitude;
     }
 
-    void checkOriginal(ExifTagInventory.Inventory originalTags, String xmp) throws Exception {
-        GpsReplacementGuard.check(originalTags);
-        XmpDescriptionDraft.requireNoAlternateLocation(xmp);
-    }
-
     boolean matches(ExifInterface exif) {
         double[] actual = exif.getLatLong();
         return actual != null && Math.abs(actual[0] - latitude) <= 0.0000001
@@ -28,9 +23,7 @@ final class GpsDraft {
             && (longitude < 0 ? "W" : "E").equals(exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF));
     }
 
-    void verify(ExifInterface staged, ExifTagInventory.Inventory originalTags, String beforeXmp, String stagedXmp) throws Exception {
-        checkOriginal(originalTags, beforeXmp);
-        XmpDescriptionDraft.requireNoAlternateLocation(stagedXmp);
+    void verify(ExifInterface staged) throws IOException {
         if (!matches(staged)) throw new IOException("GPS readback differs");
     }
 }

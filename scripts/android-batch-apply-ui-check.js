@@ -284,7 +284,7 @@ try {
         row.querySelector('strong')?.textContent === name && ${JSON.stringify(requiredText)}.every(text => row.textContent.includes(text))));
     })()`;
     await waitFor(exactRows(reviewed, ['Prepared EXIF capture time', `XMP description: ${expectedDescription}`,
-      ...(phonePicker ? ['GPS: Replace with -12.345678, -45.123456'] : []),
+      ...(phonePicker ? ['EXIF GPS: Replace with -12.345678, -45.123456'] : []),
       ...(uiPrepared ? ['Prepared EXIF capture time: 2026:02:23 23:59:55.123', 'Asia/Singapore', '+08:00'] : [])]));
     const reviewedText = await evaluate(`(${reviewed}).textContent`);
     for (const part of ['Prepared EXIF capture time', `XMP description: ${expectedDescription}`, 'JPEG and ORF filenames stay the same',

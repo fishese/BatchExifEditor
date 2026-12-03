@@ -87,13 +87,8 @@ final class StagedDescriptionVerifier {
             step = "file bytes"; byte[] beforeHash = hash(before, beforeSize), afterHash = hash(after, afterSize);
             step = "JPEG metadata";
             Snapshot old = snapshot(before), current = snapshot(after);
-            if (desired != null) {
-                DescriptionConflictGuard.check(before, old.xmp);
-                DescriptionConflictGuard.check(after, current.xmp);
-            } else if (captureTime != null || gps != null) {
-                DescriptionConflictGuard.checkIptc(before);
-                DescriptionConflictGuard.checkIptc(after);
-            }
+            DescriptionConflictGuard.check(before, old.xmp, desired != null, captureTime != null, gps != null);
+            DescriptionConflictGuard.check(after, current.xmp, desired != null, captureTime != null, gps != null);
             if (!Arrays.equals(beforeHash, hash(before, beforeSize)) || !Arrays.equals(afterHash, hash(after, afterSize))) return new Result(Status.REQUIRES_REVIEW, "Copies changed during verification");
             if (old.frame.width != current.frame.width || old.frame.height != current.frame.height || !old.codedAndTrailer.equals(current.codedAndTrailer)) return new Result(Status.REQUIRES_REVIEW, "Image data or trailer changed");
             if (!old.segments.equals(current.segments)) return new Result(Status.REQUIRES_REVIEW, "Other JPEG metadata changed");
@@ -118,7 +113,7 @@ final class StagedDescriptionVerifier {
                     if (!current.exif.tags.containsKey(key)) return new Result(Status.REQUIRES_REVIEW, "GPS tags missing");
                 }
                 try (InputStream afterInput = open(after)) {
-                    gps.verify(new ExifInterface(afterInput), old.exif, old.xmp, current.xmp);
+                    gps.verify(new ExifInterface(afterInput));
                 }
                 unexpected.remove("GPS:0001");
                 unexpected.remove("GPS:0002");

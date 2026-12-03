@@ -105,11 +105,4 @@ public class XmpDescriptionDraftTest {
         assertThrows(Exception.class, () -> XmpDescriptionDraft.requireNoAlternateCaptureTime(xmpAttribute));
         assertThrows(Exception.class, () -> XmpDescriptionDraft.requireNoAlternateCaptureTime(provenance));
     }
-    @Test public void rejectsAlternateLocationElementsAndAttributes() throws Exception {
-        XmpDescriptionDraft.requireNoAlternateLocation(HEAD + TAIL);
-        String gps = HEAD + "<e:GPSLatitude xmlns:e='http://ns.adobe.com/exif/1.0/'>12</e:GPSLatitude>" + TAIL;
-        String city = HEAD.replace("rdf:about=''", "rdf:about='' xmlns:p='http://ns.adobe.com/photoshop/1.0/' p:City='city'") + TAIL;
-        assertThrows(Exception.class, () -> XmpDescriptionDraft.requireNoAlternateLocation(gps));
-        assertThrows(Exception.class, () -> XmpDescriptionDraft.requireNoAlternateLocation(city));
-    }
 }

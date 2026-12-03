@@ -89,6 +89,7 @@ export function createReviewSnapshot(items, gpsMode, options = {}) {
         'Duplicate metadata and write fidelity are unverified',
         ...(photo.gpsWarning ? [photo.gpsWarning] : []),
         ...(session.gpsWarning && !valid ? [session.gpsWarning] : []),
+        ...(gpsMode === 'replace' && !valid && !session.gpsWarning ? ['Assigned session has no usable coordinates'] : []),
         ...(options.renameEnabled ? ['Filename estimates assume source identity and pair recovery; both require verification'] : []),
         ...(photo.captureTime && photo.digitizedTime && photo.captureTime !== photo.digitizedTime ? ['EXIF digitized time differs from capture time; review its meaning before any edit'] : []),
         ...(photo.exifDescription && session.description ? ['An EXIF description exists; reconcile description fields before any edit'] : []),

@@ -84,8 +84,7 @@ final class DescriptionStagePreparation {
             originalTags = ExifTagInventory.inspect(input);
         }
         String packet = XmpDescriptionReader.decode(editor.getAttributeBytes(ExifInterface.TAG_XMP));
-        if (desired != null) DescriptionConflictGuard.check(staged, packet);
-        else if (captureTime != null || gps != null) DescriptionConflictGuard.checkIptc(staged);
+        DescriptionConflictGuard.check(staged, packet, desired != null, captureTime != null, gps != null);
         boolean digitized = false;
         PriorEditProvenance prior = null;
         if (captureTime != null) {
@@ -95,7 +94,6 @@ final class DescriptionStagePreparation {
                 digitized = prior.digitized;
             } else digitized = CaptureTimeDraft.checkOriginal(editor, originalTags, packet, captureTime);
         }
-        if (gps != null) gps.checkOriginal(originalTags, packet);
         XmpDescriptionDraft.Result draft = XmpDescriptionDraft.draft(packet, true, desired);
         boolean timeChanged = captureTime != null && (!captureTime.corrected.equals(editor.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
             || !captureTime.offset.equals(editor.getAttribute(ExifInterface.TAG_OFFSET_TIME_ORIGINAL))
