@@ -97,8 +97,8 @@ if (exifInternalRelease) {
     androidComponents {
         onVariants(selector().withBuildType("release")) { variant ->
             variant.outputs.each { output ->
-                output.versionCode.set(5)
-                output.versionName.set("1.0-exif-internal.4")
+                output.versionCode.set(6)
+                output.versionName.set("1.0-exif-internal.5")
             }
         }
     }

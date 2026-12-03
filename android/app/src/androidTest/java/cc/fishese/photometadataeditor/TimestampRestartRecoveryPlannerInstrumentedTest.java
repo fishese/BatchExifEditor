@@ -104,8 +104,7 @@ public final class TimestampRestartRecoveryPlannerInstrumentedTest {
         try (Fixture f = new Fixture(STAGED)) {
             f.prepare();
             Snapshot original = f.review.original;
-            Snapshot edited = new Snapshot(original.device, original.inode, f.review.stagedSize, f.review.stagedSha256,
-                original.bootMount, changed(original.mtime), changed(original.ctime));
+            Snapshot edited = editedSnapshot(f.review);
             Snapshot timed = new Snapshot(edited.device, edited.inode, edited.size, edited.sha256,
                 edited.bootMount, f.review.target, changed(edited.ctime));
             Snapshot restoredBytes = new Snapshot(original.device, original.inode, original.size, original.sha256,
@@ -132,6 +131,48 @@ public final class TimestampRestartRecoveryPlannerInstrumentedTest {
             f.prepare();
             checkStep(f, 1, State.ABORTED, f.review.original, f.review.original, Disposition.NO_PENDING_RECOVERY_CANDIDATE);
             assertTrue(Files.isRegularFile(f.backup));
+        }
+    }
+
+    @Test public void sourceMatchingANewerVerifiedReceiptStillRequiresReview() throws Exception {
+        requireEnabled();
+        try (Fixture f = new Fixture(STAGED)) {
+            History reviewed = f.prepare();
+            Snapshot edited = editedSnapshot(f.review);
+            writeSynthetic(f, 1, State.BYTE_ATTEMPT, null, false);
+            writeSynthetic(f, 2, State.BYTES_VERIFIED, edited, false);
+            Observation fresh = f.inspect(REVIEW, null);
+            ModeledSource source = source(f.review, edited);
+
+            assertEquals(State.BYTES_VERIFIED, fresh.history.last());
+            assertEquals(Disposition.NEEDS_REVIEW, assess(reviewed, fresh, source));
+            assertEquals(Disposition.RESTORE_ORIGINAL_BYTES_CANDIDATE,
+                assess(fresh.history, f.inspect(REVIEW, null), source));
+        }
+    }
+
+    @Test public void rejectsAChangedReceiptAtTheSameSequenceAndState() throws Exception {
+        requireEnabled();
+        try (Fixture f = new Fixture(STAGED)) {
+            f.prepare();
+            Snapshot edited = editedSnapshot(f.review);
+            writeSynthetic(f, 1, State.BYTE_ATTEMPT, null, false);
+            writeSynthetic(f, 2, State.BYTES_VERIFIED, edited, false);
+            History reviewed = f.inspect(REVIEW, null).history;
+
+            Snapshot changedReceipt = new Snapshot(edited.device, edited.inode, edited.size, edited.sha256,
+                edited.bootMount, edited.mtime, changed(edited.ctime));
+            writeSynthetic(f, 2, State.BYTES_VERIFIED, changedReceipt, false);
+            Observation fresh = f.inspect(REVIEW, null);
+            ModeledSource source = source(f.review, changedReceipt);
+
+            assertEquals(reviewed.entries.size(), fresh.history.entries.size());
+            assertEquals(reviewed.last(), fresh.history.last());
+            assertEquals(Disposition.NEEDS_REVIEW, assess(reviewed, fresh, source));
+            assertEquals(Disposition.RESTORE_ORIGINAL_BYTES_CANDIDATE,
+                assess(fresh.history, f.inspect(REVIEW, null), source));
+            assertEquals(Disposition.NEEDS_REVIEW,
+                assess(fresh.history, f.inspect(REVIEW, null), source(f.review, edited)));
         }
     }
 
@@ -169,6 +210,12 @@ public final class TimestampRestartRecoveryPlannerInstrumentedTest {
     }
 
     private static Stamp changed(Stamp time) { return new Stamp(time.seconds, time.nanos + 1); }
+
+    private static Snapshot editedSnapshot(Envelope envelope) {
+        Snapshot original = envelope.original;
+        return new Snapshot(original.device, original.inode, envelope.stagedSize, envelope.stagedSha256,
+            original.bootMount, changed(original.mtime), changed(original.ctime));
+    }
 
     private static Disposition assess(History reviewed, Observation fresh, ModeledSource source) {
         return TimestampRestartRecoveryPlanner.assess(reviewed, fresh, source);

@@ -6,6 +6,9 @@ import java.io.IOException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -214,6 +217,81 @@ public class PairRenameJournalInstrumentedTest {
         assertOriginalsAndUnrelated();
     }
 
+    @Test public void discoversDistinctOperationIdsAndPreservesIncompleteEvidence() throws Exception {
+        Files.delete(unrelatedJournal);
+        String recordOnlyId = "00000000000000000000000000000000";
+        try (Guard guard = journal.acquire()) {
+            assertEquals(Collections.emptyList(), journal.discover(guard));
+            journal.begin(guard, plan, ORIGINAL_NAMES);
+            Files.write(claim(OTHER_ID, 2), UNRELATED_BYTES);
+            Files.write(record(recordOnlyId, 1), UNRELATED_BYTES);
+        }
+        PairRenameJournal reopened = new PairRenameJournal(directory);
+        try (Guard guard = reopened.acquire()) {
+            assertEquals(Arrays.asList(recordOnlyId, ID, OTHER_ID), reopened.discover(guard));
+            assertEquals(PREPARED, reopened.read(guard, ID).last().state);
+            assertThrows(IOException.class, () -> reopened.read(guard, OTHER_ID));
+            assertThrows(IOException.class, () -> reopened.read(guard, recordOnlyId));
+            assertArrayEquals(UNRELATED_BYTES, Files.readAllBytes(claim(OTHER_ID, 2)));
+            assertArrayEquals(UNRELATED_BYTES, Files.readAllBytes(record(recordOnlyId, 1)));
+        }
+    }
+
+    @Test public void rejectsUnknownNamesAndNonRegularEvidenceWithoutFollowingIt() throws Exception {
+        try (Guard guard = journal.acquire()) {
+            journal.begin(guard, plan, ORIGINAL_NAMES);
+            assertThrows(IOException.class, () -> journal.discover(guard));
+            assertArrayEquals(UNRELATED_BYTES, Files.readAllBytes(unrelatedJournal));
+            Files.delete(unrelatedJournal);
+            for (String malformed : new String[]{OTHER_ID + ".00.claim", OTHER_ID + ".12.record", OTHER_ID + ".0.tmp"}) {
+                Path unexpected = Files.write(directory.resolve(malformed), UNRELATED_BYTES);
+                assertThrows(IOException.class, () -> journal.discover(guard));
+                assertArrayEquals(UNRELATED_BYTES, Files.readAllBytes(unexpected));
+                Files.delete(unexpected);
+            }
+            Files.createDirectory(claim(OTHER_ID, 0));
+            assertThrows(IOException.class, () -> journal.discover(guard));
+            assertTrue(Files.isDirectory(claim(OTHER_ID, 0)));
+            Files.delete(claim(OTHER_ID, 0));
+            Files.createSymbolicLink(claim(OTHER_ID, 0), unrelatedPhoto);
+            assertThrows(IOException.class, () -> journal.discover(guard));
+            assertTrue(Files.isSymbolicLink(claim(OTHER_ID, 0)));
+            assertArrayEquals(UNRELATED_BYTES, Files.readAllBytes(unrelatedPhoto));
+        }
+    }
+
+    @Test public void refusesAnOversizedInventoryInsteadOfReturningAPartialList() throws Exception {
+        Files.delete(unrelatedJournal);
+        try (Guard guard = journal.acquire()) {
+            for (int index = 0; index < PairRenameJournal.MAX_INVENTORY_FILES; index++)
+                Files.createFile(claim(String.format(Locale.ROOT, "%032x", index), 0));
+            assertEquals(PairRenameJournal.MAX_INVENTORY_FILES, journal.discover(guard).size());
+            Files.createFile(claim(OTHER_ID, 0));
+            assertThrows(IOException.class, () -> journal.discover(guard));
+            assertTrue(Files.isRegularFile(claim(OTHER_ID, 0)));
+        }
+    }
+
+    @Test public void refusesInventoryAfterTheLockFileIsReplacedOrGuardClosed() throws Exception {
+        Files.delete(unrelatedJournal);
+        Path activeLock = directory.resolve("pair-rename-operation.lock");
+        Path originalLock = root.resolve("original.lock");
+        Guard guard = journal.acquire();
+        try (Guard ignored = guard) {
+            journal.begin(guard, plan, ORIGINAL_NAMES);
+            Files.move(activeLock, originalLock);
+            try {
+                Files.createFile(activeLock);
+                assertThrows(IOException.class, () -> journal.discover(guard));
+            } finally {
+                Files.deleteIfExists(activeLock);
+                Files.move(originalLock, activeLock);
+            }
+            assertEquals(Collections.singletonList(ID), journal.discover(guard));
+        }
+        assertThrows(IOException.class, () -> journal.discover(guard));
+    }
+
     @Test public void rejectsConcurrentStoresAndWrongThreadAndReleasesOnClose() throws Exception {
         PairRenameJournal sameDirectory = new PairRenameJournal(directory);
         ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -224,6 +302,7 @@ public class PairRenameJournalInstrumentedTest {
                     try (Guard ignored = sameDirectory.acquire()) { }
                 });
                 assertThrows(IOException.class, () -> journal.read(guard, ID));
+                assertThrows(IOException.class, () -> journal.discover(guard));
                 assertThrows(IOException.class, guard::close);
             });
             rejected.get(5, TimeUnit.SECONDS);

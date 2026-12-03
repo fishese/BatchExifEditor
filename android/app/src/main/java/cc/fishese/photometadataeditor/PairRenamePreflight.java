@@ -143,6 +143,11 @@ final class PairRenamePreflight {
         return value != null && !value.trim().isEmpty();
     }
 
+    static boolean exactOriginalPairNames(String jpegName, String orfName) {
+        return validName(jpegName) && validName(orfName) && jpegExtension(jpegName) != null
+            && extension(orfName).equalsIgnoreCase(".orf") && stem(jpegName).equals(stem(orfName));
+    }
+
     private static boolean validName(String value) {
         return value != null && stem(value).length() > 0 && !value.contains("/") && !value.contains("\\")
             && value.codePoints().noneMatch(Character::isISOControl)

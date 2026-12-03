@@ -45,16 +45,7 @@ final class JpegMtimeCapability {
             throw new IOException("Timestamp capability probe unavailable");
         }
         Uri media = primaryImageUri(plan.sourceUri);
-        if (context.checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-            throw new IOException("Original media access unavailable");
-        }
-        boolean readGrant = context.checkUriPermission(media, Process.myPid(), Process.myUid(),
-            Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED;
-        String readPermission = Build.VERSION.SDK_INT >= 33
-            ? Manifest.permission.READ_MEDIA_IMAGES : Manifest.permission.READ_EXTERNAL_STORAGE;
-        if (!readGrant && context.checkSelfPermission(readPermission) != PackageManager.PERMISSION_GRANTED) {
-            throw new IOException("Primary photo read permission unavailable");
-        }
+        requireReadAccess(context, media);
         requireWriteGrant(context, media);
         ContentResolver resolver = context.getContentResolver();
         File primaryRoot = Environment.getExternalStorageDirectory().getCanonicalFile();
@@ -126,14 +117,14 @@ final class JpegMtimeCapability {
         };
     }
 
-    private static JpegMtimeEvidence.State state(StructStat stat, int access, boolean supported) throws IOException {
+    static JpegMtimeEvidence.State state(StructStat stat, int access, boolean supported) throws IOException {
         if (stat.st_mtim == null || stat.st_ctim == null) throw new IOException("Nanosecond file times unavailable");
         return new JpegMtimeEvidence.State(stat.st_dev, stat.st_ino, stat.st_size,
             stat.st_mtim.tv_sec, stat.st_mtim.tv_nsec, stat.st_ctim.tv_sec, stat.st_ctim.tv_nsec,
             OsConstants.S_ISREG(stat.st_mode), stat.st_nlink == 1, supported, access);
     }
 
-    private static String hash(FileDescriptor fd, long size) throws Exception {
+    static String hash(FileDescriptor fd, long size) throws Exception {
         // Positional reads preserve offsets on duplicated provider file descriptions.
         return OriginalStreamDigest.read(new InputStream() {
             private long position;
@@ -153,6 +144,19 @@ final class JpegMtimeCapability {
                 }
             }
         }, size);
+    }
+
+    static void requireReadAccess(Context context, Uri media) throws IOException {
+        if (context.checkSelfPermission(Manifest.permission.ACCESS_MEDIA_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            throw new IOException("Original media access unavailable");
+        }
+        boolean readGrant = context.checkUriPermission(media, Process.myPid(), Process.myUid(),
+            Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED;
+        String readPermission = Build.VERSION.SDK_INT >= 33
+            ? Manifest.permission.READ_MEDIA_IMAGES : Manifest.permission.READ_EXTERNAL_STORAGE;
+        if (!readGrant && context.checkSelfPermission(readPermission) != PackageManager.PERMISSION_GRANTED) {
+            throw new IOException("Primary photo read permission unavailable");
+        }
     }
 
     static Uri primaryImageUri(String raw) throws IOException {
@@ -175,7 +179,7 @@ final class JpegMtimeCapability {
         }
     }
 
-    private static File currentPath(ContentResolver resolver, Uri media, BackupPlanStore.Plan plan, File root)
+    static File currentPath(ContentResolver resolver, Uri media, BackupPlanStore.Plan plan, File root)
             throws IOException {
         String[] fields = { MediaStore.MediaColumns.DATA, MediaStore.MediaColumns.DISPLAY_NAME,
             MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.DATE_MODIFIED,
@@ -203,12 +207,12 @@ final class JpegMtimeCapability {
         }
     }
 
-    private static FileDescriptor openReadOnly(File path) throws Exception {
+    static FileDescriptor openReadOnly(File path) throws Exception {
         return Os.open(path.getPath(), OsConstants.O_RDONLY | OsConstants.O_NOFOLLOW
             | OsConstants.O_CLOEXEC | OsConstants.O_NONBLOCK, 0);
     }
 
-    private static FileDescriptor requireDescriptor(ParcelFileDescriptor descriptor) throws IOException {
+    static FileDescriptor requireDescriptor(ParcelFileDescriptor descriptor) throws IOException {
         if (descriptor == null) throw new IOException("MediaStore did not provide a photo descriptor");
         return descriptor.getFileDescriptor();
     }

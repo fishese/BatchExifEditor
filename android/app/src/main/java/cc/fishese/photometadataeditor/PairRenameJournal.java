@@ -1,5 +1,6 @@
 package cc.fishese.photometadataeditor;
 
+import android.os.ParcelFileDescriptor;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
@@ -16,11 +17,13 @@ import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -28,6 +31,9 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import cc.fishese.photometadataeditor.PairRenamePreflight.Layout;
 import static cc.fishese.photometadataeditor.PairRenamePreflight.Layout.BOTH_AT_TARGET;
 import static cc.fishese.photometadataeditor.PairRenamePreflight.Layout.JPEG_AT_TARGET;
@@ -46,6 +52,10 @@ final class PairRenameJournal {
 
     private static final int MAGIC = 0x504d5250, VERSION = 1, HASH_BYTES = 32;
     private static final int MAX_RECORDS = 12, MAX_TEXT = 4096, MAX_RECORD_BYTES = 32 * 1024;
+    static final int MAX_INVENTORY_FILES = 8192;
+    private static final String LOCK_NAME = "pair-rename-operation.lock";
+    private static final String ID_PATTERN = "[a-f0-9]{32}";
+    private static final Pattern EVIDENCE_NAME = Pattern.compile("(" + ID_PATTERN + ")\\.(0|[1-9][0-9]?)\\.(claim|record)");
     // Check this before opening another channel to the same lock file. Closing an
     // overlapping channel can release process-owned locks on some filesystems.
     private static final Set<Path> ACTIVE_DIRECTORIES = new HashSet<>();
@@ -105,21 +115,25 @@ final class PairRenameJournal {
 
     final class Guard implements AutoCloseable {
         private final Thread owner = Thread.currentThread();
-        private final FileChannel channel;
+        private final ParcelFileDescriptor.AutoCloseOutputStream lockStream;
         private final FileLock lock;
         private final FileDescriptor directoryDescriptor;
+        private final StructStat lockIdentity;
         private boolean closed;
 
-        private Guard(FileChannel channel, FileLock lock, FileDescriptor directoryDescriptor) {
-            this.channel = channel;
+        private Guard(ParcelFileDescriptor.AutoCloseOutputStream lockStream, FileLock lock,
+                      FileDescriptor directoryDescriptor, StructStat lockIdentity) {
+            this.lockStream = lockStream;
             this.lock = lock;
             this.directoryDescriptor = directoryDescriptor;
+            this.lockIdentity = lockIdentity;
         }
 
         private void check(PairRenameJournal journal) throws IOException {
             if (PairRenameJournal.this != journal || Thread.currentThread() != owner || closed || !lock.isValid())
                 throw new IOException("Pair journal lock is unavailable for this operation");
             requireDirectoryIdentity(statDirectory(directory));
+            requireLockIdentity(lockIdentity);
         }
 
         @Override public void close() throws IOException {
@@ -127,7 +141,7 @@ final class PairRenameJournal {
             if (closed) return;
             closed = true;
             try {
-                try (FileChannel ignored = channel) {
+                try (ParcelFileDescriptor.AutoCloseOutputStream ignored = lockStream) {
                     lock.release();
                 } finally {
                     closeDirectory(directoryDescriptor);
@@ -159,7 +173,7 @@ final class PairRenameJournal {
         synchronized (ACTIVE_DIRECTORIES) {
             if (!ACTIVE_DIRECTORIES.add(directory)) throw new IOException("Another pair operation is active");
         }
-        FileChannel channel = null;
+        ParcelFileDescriptor.AutoCloseOutputStream lockStream = null;
         FileDescriptor directoryDescriptor = null;
         try {
             requireDirectoryIdentity(statDirectory(directory));
@@ -170,16 +184,18 @@ final class PairRenameJournal {
             } catch (ErrnoException failed) {
                 throw new IOException("Pair journal directory is unavailable", failed);
             }
-            channel = FileChannel.open(directory.resolve("pair-rename-operation.lock"), StandardOpenOption.CREATE,
-                StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS);
-            FileLock lock = channel.tryLock();
+            ParcelFileDescriptor lockDescriptor = openLock();
+            lockStream = new ParcelFileDescriptor.AutoCloseOutputStream(lockDescriptor);
+            StructStat lockIdentity = statOpenLock(lockDescriptor.getFileDescriptor());
+            FileLock lock = lockStream.getChannel().tryLock();
             if (lock == null) throw new IOException("Another pair operation is active");
             requireDirectoryIdentity(statDirectory(directory));
-            return new Guard(channel, lock, directoryDescriptor);
+            requireLockIdentity(lockIdentity);
+            return new Guard(lockStream, lock, directoryDescriptor, lockIdentity);
         } catch (IOException | RuntimeException failed) {
             try {
                 try {
-                    if (channel != null) channel.close();
+                    if (lockStream != null) lockStream.close();
                 } finally {
                     if (directoryDescriptor != null) closeDirectory(directoryDescriptor);
                 }
@@ -196,6 +212,40 @@ final class PairRenameJournal {
     private static StructStat statDirectory(Path directory) throws IOException {
         try { return Os.lstat(directory.toString()); }
         catch (ErrnoException failed) { throw new IOException("Pair journal directory is unavailable", failed); }
+    }
+
+    private ParcelFileDescriptor openLock() throws IOException {
+        FileDescriptor raw = null;
+        try {
+            raw = Os.open(directory.resolve(LOCK_NAME).toString(), OsConstants.O_WRONLY | OsConstants.O_CREAT
+                | OsConstants.O_NOFOLLOW | OsConstants.O_CLOEXEC | OsConstants.O_NONBLOCK, 0600);
+            // Close the initial descriptor before obtaining a process-owned file lock.
+            return ParcelFileDescriptor.dup(raw);
+        } catch (ErrnoException failed) {
+            throw new IOException("Pair journal lock is unavailable", failed);
+        } finally {
+            if (raw != null) closeDirectory(raw);
+        }
+    }
+
+    private static StructStat statOpenLock(FileDescriptor descriptor) throws IOException {
+        try {
+            StructStat stat = Os.fstat(descriptor);
+            if (!OsConstants.S_ISREG(stat.st_mode)) throw new IOException("Pair journal lock is not a regular file");
+            return stat;
+        } catch (ErrnoException failed) {
+            throw new IOException("Pair journal lock is unavailable", failed);
+        }
+    }
+
+    private void requireLockIdentity(StructStat expected) throws IOException {
+        try {
+            StructStat stat = Os.lstat(directory.resolve(LOCK_NAME).toString());
+            if (!OsConstants.S_ISREG(stat.st_mode) || stat.st_dev != expected.st_dev || stat.st_ino != expected.st_ino)
+                throw new IOException("Pair journal lock file changed");
+        } catch (ErrnoException failed) {
+            throw new IOException("Pair journal lock is unavailable", failed);
+        }
     }
 
     private void requireDirectoryIdentity(StructStat actual) throws IOException {
@@ -217,6 +267,34 @@ final class PairRenameJournal {
         if (plan == null || verifiedLayout != ORIGINAL_NAMES) throw new IOException("Pair plan is not ready");
         if (countFiles(plan.id) != 0) throw new IOException("Pair operation ID already has journal evidence");
         return publish(guard, plan, 0, new byte[HASH_BYTES], new Transition(State.PREPARED, verifiedLayout));
+    }
+
+    // Candidate IDs only. Even a single claim or record is visible here, and
+    // recovery still requires a guarded read and independent durability checks.
+    List<String> discover(Guard guard) throws IOException, InterruptedException {
+        guard.check(this);
+        checkInterrupted();
+        Set<String> ids = new TreeSet<>();
+        int count = 0;
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(directory)) {
+            for (Path file : files) {
+                checkInterrupted();
+                String name = file.getFileName().toString();
+                if (LOCK_NAME.equals(name)) continue; // The guard verifies the lock file separately.
+                if (++count > MAX_INVENTORY_FILES) throw new IOException("Too much pair journal evidence to inventory");
+                Matcher evidence = EVIDENCE_NAME.matcher(name);
+                if (!evidence.matches() || Integer.parseInt(evidence.group(2)) >= MAX_RECORDS)
+                    throw new IOException("Unrecognized pair journal entry");
+                if (!Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS).isRegularFile())
+                    throw new IOException("Pair journal evidence is not a regular file");
+                ids.add(evidence.group(1));
+            }
+        } catch (DirectoryIteratorException failed) {
+            throw failed.getCause();
+        }
+        checkInterrupted();
+        guard.check(this);
+        return Collections.unmodifiableList(new ArrayList<>(ids));
     }
 
     History read(Guard guard, String id) throws Exception {
@@ -456,7 +534,7 @@ final class PairRenameJournal {
     }
 
     private static void validateId(String id) {
-        if (id == null || !id.matches("[a-f0-9]{32}")) throw new IllegalArgumentException("Invalid pair operation ID");
+        if (id == null || !id.matches(ID_PATTERN)) throw new IllegalArgumentException("Invalid pair operation ID");
     }
 
     private static void validateText(String value) {

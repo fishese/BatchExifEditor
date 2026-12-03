@@ -85,6 +85,28 @@ try {
   await select('Photo day', `'content://pme-date/photo1'`);
   await select('Dive day', `[...s.options].find(o=>o.textContent.includes('Synthetic first dive')).value`);
   await waitFor(`document.body.textContent.includes('Date shift: +784 day(s)') && ![...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Create review snapshot').disabled`, 'Explicit pair did not update the day shift');
+  // Fit the synthetic groups on the emulator viewport while exercising the real
+  // Android WebView pointer handling. The bridge remains mocked; no files change.
+  await evaluate(`(() => {const container=document.querySelector('.photo-groups');container.style.zoom='0.6';container.scrollIntoView({block:'center'});})()`);
+  const dragPhoto = async (photoName, destination) => {
+    const points = await evaluate(`(() => {
+      const tile=document.querySelector('[aria-label="View details for ${photoName}"]');
+      const handle=tile?.closest('.photo-card')?.querySelector('.photo-drag-handle');
+      const group=[...document.querySelectorAll('[data-photo-group]')].find(g=>g.querySelector('summary')?.textContent.includes(${JSON.stringify(destination)}));
+      const target=group?.querySelector('summary');
+      if(!handle || !target)throw Error('Missing synthetic drag source or target');
+      const center=e=>{const r=e.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2}};
+      return {start:center(handle),end:center(target),width:innerWidth,height:innerHeight};
+    })()`);
+    for (const point of [points.start, points.end]) if (point.x < 0 || point.y < 0 || point.x >= points.width || point.y >= points.height) throw new Error('Synthetic drag target is outside the test viewport');
+    await send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[points.start]});
+    await send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[points.end]});
+    await delay(100);
+    await send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+    await waitFor(`(() => {const group=[...document.querySelectorAll('[data-photo-group]')].find(g=>g.querySelector('summary')?.textContent.includes(${JSON.stringify(destination)}));return !!group?.querySelector('[aria-label="View details for ${photoName}"]');})()`, 'Touch drag did not reassign the synthetic photo');
+  };
+  await dragPhoto('photo1.jpg', 'Synthetic second dive');
+  await dragPhoto('photo1.jpg', 'Synthetic first dive');
   await evaluate(`document.querySelector('[aria-label="View details for photo1.jpg"]').click()`);
   await waitFor(`!![...document.querySelectorAll('label')].find(l=>l.textContent.trim().startsWith('Assignment'))`, 'Synthetic photo details did not open');
   await select('Assignment', `JSON.stringify(['manual','','second'])`);
@@ -139,5 +161,5 @@ try {
   await waitFor(`document.body.textContent.includes('Date shift: +783 day(s)')`, 'Missing reference evidence could not be reselected');
   await send('Page.reload'); await resume(true, true);
   await waitFor(`document.body.textContent.includes('Select a reference again if its date changed') && [...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Create review snapshot').disabled`, 'Changed photo date did not invalidate saved pairing');
-  console.log('Synthetic Android UI verified pairing, persistence, stale references, and anchor correction invalidation.');
+  console.log('Synthetic Android UI verified touchscreen reassignment, pairing, persistence, stale references, and anchor correction invalidation.');
 } finally { socket.close(); }

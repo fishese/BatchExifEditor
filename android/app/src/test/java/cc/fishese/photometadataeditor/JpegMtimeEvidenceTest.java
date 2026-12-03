@@ -2,6 +2,9 @@ package cc.fishese.photometadataeditor;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import org.junit.Test;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 
 /** Standalone synthetic host checks: no Android, provider, filesystem writes or timestamp syscall. */
 public final class JpegMtimeEvidenceTest {
@@ -38,8 +41,64 @@ public final class JpegMtimeEvidenceTest {
         try { action.run(); throw new AssertionError("Expected rejection"); }
         catch (IOException expected) { checks++; }
     }
-    @org.junit.Test public void syntheticEvidenceChecks() throws Exception {
+    @Test public void syntheticEvidenceChecks() throws Exception {
         main(new String[0]);
+    }
+
+    @Test public void readOnlyObservationHashesBothPairsAndPreservesExactFacts() throws Exception {
+        Handle direct = readOnlyHandle(), original = readOnlyHandle();
+        Handle reopenedDirect = readOnlyHandle(), reopenedOriginal = readOnlyHandle();
+        JpegMtimeEvidence.State found = observe(direct, original, reopenedDirect, reopenedOriginal);
+
+        assertEquals(DEVICE, found.device);
+        assertEquals(INODE, found.inode);
+        assertEquals(123456789, found.modifiedNanos);
+        assertEquals(987654321, found.changedNanos);
+        for (Handle handle : new Handle[]{direct, original, reopenedDirect, reopenedOriginal}) {
+            assertEquals(1, handle.reads);
+        }
+    }
+
+    @Test public void readOnlyObservationRejectsWritableOrChangedReopenedDescriptors() throws Exception {
+        Handle writable = readOnlyHandle();
+        writable.current = state(DEVICE, INODE, JPEG.length, 123456789, 987654321, true, true, false, 2);
+        assertThrows(IOException.class, () -> observe(readOnlyHandle(), readOnlyHandle(), readOnlyHandle(), writable));
+        assertEquals(0, writable.reads);
+
+        Handle replacement = readOnlyHandle();
+        replacement.current = state(DEVICE, INODE ^ (1L << 40), JPEG.length, 123456789, 987654321,
+            true, true, false, 0);
+        assertThrows(IOException.class, () -> observe(readOnlyHandle(), readOnlyHandle(), replacement, readOnlyHandle()));
+
+        Handle changedBytes = readOnlyHandle();
+        changedBytes.bytes[2] ^= 1;
+        assertThrows(IOException.class, () -> observe(readOnlyHandle(), readOnlyHandle(), readOnlyHandle(), changedBytes));
+    }
+
+    @Test public void readOnlyObservationRejectsRacesAcrossPairsAndAtTheNamedPath() throws Exception {
+        Handle heldOriginal = readOnlyHandle(), reopenedOriginal = readOnlyHandle();
+        reopenedOriginal.duringRead = () -> heldOriginal.current = state(DEVICE, INODE, JPEG.length,
+            123456789, 987654322, true, true, false, 0);
+        assertThrows(IOException.class, () -> observe(readOnlyHandle(), heldOriginal, readOnlyHandle(), reopenedOriginal));
+
+        JpegMtimeEvidence.State observed = observe(readOnlyHandle(), readOnlyHandle(), readOnlyHandle(), readOnlyHandle());
+        JpegMtimeEvidence.requireSameNamedSource(observed, readOnlyHandle().current);
+        JpegMtimeEvidence.State replacedPath = state(DEVICE, INODE ^ (1L << 40), JPEG.length,
+            123456789, 987654321, true, true, false, 0);
+        assertThrows(IOException.class, () -> JpegMtimeEvidence.requireSameNamedSource(observed, replacedPath));
+    }
+
+    private static Handle readOnlyHandle() {
+        Handle handle = new Handle(0);
+        handle.current = state(DEVICE, INODE, JPEG.length, 123456789, 987654321, true, true, false, 0);
+        return handle;
+    }
+
+    private static JpegMtimeEvidence.State observe(Handle direct, Handle original, Handle reopenedDirect,
+            Handle reopenedOriginal) throws Exception {
+        String reviewedSha256 = OriginalStreamDigest.read(new ByteArrayInputStream(JPEG), JPEG.length);
+        return JpegMtimeEvidence.observeReadOnly(JPEG.length, 1700000000L, reviewedSha256,
+            direct, original, reopenedDirect, reopenedOriginal);
     }
 
     public static void main(String[] args) throws Exception {

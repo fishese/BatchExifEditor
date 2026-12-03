@@ -22,6 +22,7 @@ import { draftRequest } from '../src/draft-request.js';
 import { draftInventorySnapshot, runDraftOperation, timestampEvidenceWarning } from '../src/draft-inventory.js';
 import { batchAttemptReasonText, canReviewSavedBatch, describeSavedAttempt, preflightStopText, validateBatchResult } from '../src/batch-attempt.js';
 import { acknowledgeSourceRescan, checkSourceMutationCanStart, createSourceMutation, observeSourceMutation, persistSelectionWithMutationLocks, readSourceMutation, sourceMutationUris, withSourceMutation } from '../src/source-mutations.js';
+import { PhotoAssignmentDrag } from './photo-assignment-drag.jsx';
 import './style.css';
 const PhotoBrowser = registerPlugin('PhotoBrowser');
 const gpsLabel = gps => gps ? `${gps.latitude.toFixed(6)}, ${gps.longitude.toFixed(6)}` : 'not available';
@@ -71,7 +72,7 @@ function Thumbnail({ uri }) {
     if (node.current) observer.observe(node.current);
     return () => { active = false; observer.disconnect(); };
   }, [uri]);
-  return <span ref={node} className="thumbnail">{url ? <img src={url} alt=""/> : 'JPEG'}</span>;
+  return <span ref={node} className="thumbnail">{url ? <img src={url} alt="" draggable={false}/> : 'JPEG'}</span>;
 }
 
 const PHOTO_PAGE_SIZE = 96;
@@ -86,11 +87,17 @@ function PagedRows({ items, label, render }) {
   const page = Math.min(requestedPage, Math.max(0, Math.ceil(items.length / REVIEW_PAGE_SIZE) - 1));
   return <><PageControls page={page} count={items.length} size={REVIEW_PAGE_SIZE} onChange={setRequestedPage} label={`${label} pages`}/><ul className="sessions">{items.slice(page * REVIEW_PAGE_SIZE, (page + 1) * REVIEW_PAGE_SIZE).map(render)}</ul></>;
 }
-function PhotoGrid({ items, selected, onSelect, label }) {
+function PhotoGrid({ items, selected, onSelect, label, canDrag, startDrag }) {
   const [requestedPage, setRequestedPage] = useState(0);
   const page = Math.min(requestedPage, Math.max(0, Math.ceil(items.length / PHOTO_PAGE_SIZE) - 1));
   const visible = items.slice(page * PHOTO_PAGE_SIZE, (page + 1) * PHOTO_PAGE_SIZE);
-  return <><PageControls page={page} count={items.length} size={PHOTO_PAGE_SIZE} onChange={setRequestedPage} label={`${label} photo pages`}/><div className="photo-grid">{visible.map(({ photo }) => <button type="button" className="photo-tile" key={photo.uri} aria-label={`View details for ${photo.name}`} aria-pressed={selected === photo.uri} onClick={() => onSelect(photo.uri)}><Thumbnail uri={photo.uri}/><span title={photo.name}>{photo.name}</span></button>)}</div></>;
+  return <>
+    <PageControls page={page} count={items.length} size={PHOTO_PAGE_SIZE} onChange={setRequestedPage} label={`${label} photo pages`}/>
+    <div className="photo-grid">{visible.map(({ photo, view }) => <div className="photo-card" key={photo.uri}>
+      <button type="button" className="photo-tile" aria-label={`View details for ${photo.name}`} aria-pressed={selected === photo.uri} onClick={() => onSelect(photo.uri)}><Thumbnail uri={photo.uri}/><span title={photo.name}>{photo.name}</span></button>
+      {canDrag(photo) && <span className="photo-drag-handle" aria-hidden="true" onPointerDown={event => startDrag(event, photo, view.chosen)} onContextMenu={event => event.preventDefault()}><span>⠿</span></span>}
+    </div>)}</div>
+  </>;
 }
 
 function App() {
@@ -817,6 +824,31 @@ function App() {
   const groups = [...sessions.map((session, index) => ({ key: sessionKey(session), label: sessionLabel(session, index) })), { key: '', label: 'Unassigned' }];
   const selectedPhoto = photoLookup.get(selectedPhotoUri);
   const selectedView = selectedPhoto ? photoView(selectedPhoto) : null;
+  const assignmentPaused = scanning || updatingAccess || draftWorking || Boolean(pendingSourceMutation.current && !pendingSourceMutation.current.settled);
+  function canChangeAssignment(photo) {
+    return photoLookup.get(photo.uri) === photo && !pairingIncomplete && !assignmentPaused &&
+      !draftOperationBusy() && !ownSourceMutation.current && !(pendingSourceMutation.current && !pendingSourceMutation.current.settled) &&
+      !rescanRequiredRef.current.has(photo.uri);
+  }
+  function reassignPhoto(photo, target, origin) {
+    if (!canChangeAssignment(photo) || target === origin || photoView(photo).chosen !== origin ||
+      (target !== '' && !sessionLookup.has(target))) return false;
+    setMoves(old => ({ ...old, [photo.uri]: target }));
+    return true;
+  }
+  function dropPhoto(photo, target, origin) {
+    if (!reassignPhoto(photo, target, origin)) return;
+    const entry = sessionLookup.get(target);
+    setNotice(`Moved ${photo.name} to ${entry ? sessionLabel(entry.session, entry.index) : 'Unassigned'}.`);
+  }
+  function resetAssignment(photo) {
+    if (!canChangeAssignment(photo)) return;
+    setMoves(old => {
+      const next = { ...old };
+      delete next[photo.uri];
+      return next;
+    });
+  }
   const noActivePhotos = !photos.length && !activeFolderUri && !activePhotoUris.length;
   const canRescanFolder = Boolean(rememberedBatch?.folderUri && (activeFolderUri === rememberedBatch.folderUri || noActivePhotos));
   const rememberedPhotoUris = useMemo(() => new Set(Array.isArray(rememberedBatch?.photoUris) ? rememberedBatch.photoUris : []), [rememberedBatch?.photoUris]);
@@ -1229,10 +1261,13 @@ function App() {
         <button onClick={resolvePhotoZones} disabled={pairingIncomplete || !hasConfirmedPhotoZone || resolvingZones}>{resolvingZones ? 'Resolving offsets…' : 'Resolve photo offsets'}</button>
         {resolvingZones && <button onClick={() => { zoneGeneration.current++; setResolvingZones(false); }}>Cancel offset resolution</button>}
         <label className="check"><input type="checkbox" checked={mtimeEnabled} onChange={e => setMtimeEnabled(e.target.checked)}/> Show estimated file modification times in the preview only.</label>
-      </div>{groups.map(group => <details className="photo-group" key={group.key} open={group.key === '' || grouped.get(group.key).length > 0}>
+      </div>
+      {sessions.length > 0 && !pairingIncomplete && !assignmentPaused && photos.some(photo => !rescanRequired.has(photo.uri)) &&
+        <p className="photo-drag-help">Drag a photo by its handle to a session or Unassigned, or open its thumbnail and choose an assignment.</p>}
+      <PhotoAssignmentDrag onDrop={dropPhoto}>{startDrag => groups.map(group => <details className="photo-group" data-photo-group={group.key} key={group.key} open={group.key === '' || grouped.get(group.key).length > 0}>
         <summary>{group.label} · {grouped.get(group.key).length}</summary>
-        <PhotoGrid items={grouped.get(group.key)} selected={selectedPhotoUri} label={group.label} onSelect={uri => { if (selectedPhotoUri === uri) photoDetailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }); else setSelectedPhotoUri(uri); }}/>
-      </details>)}
+        <PhotoGrid items={grouped.get(group.key)} selected={selectedPhotoUri} label={group.label} startDrag={startDrag} canDrag={photo => sessions.length > 0 && canChangeAssignment(photo)} onSelect={uri => { if (selectedPhotoUri === uri) photoDetailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }); else setSelectedPhotoUri(uri); }}/>
+      </details>)}</PhotoAssignmentDrag>
       {selectedPhoto && (() => {
         const photo = selectedPhoto, v = selectedView;
         const manualMove = Object.prototype.hasOwnProperty.call(moves, photo.uri);
@@ -1263,12 +1298,12 @@ function App() {
               {baselineErrors[photo.uri] && <span className="error">{baselineErrors[photo.uri]}</span>}
               {baselines[photo.uri] && <><span>Original time recorded for this review.</span><button onClick={() => { setBaselines(old => { const next = { ...old }; delete next[photo.uri]; return next; }); setConfirmedZone(false); }}>Clear reviewed time</button></>}
             </details>
-            <label>Assignment <select value={v.chosen} disabled={pairingIncomplete} onChange={e => setMoves(old => ({ ...old, [photo.uri]: e.target.value }))}>
+            <label>Assignment <select value={v.chosen} disabled={!canChangeAssignment(photo)} onChange={e => reassignPhoto(photo, e.target.value, v.chosen)}>
               <option value="">Unassigned</option>
               {sessions.map((session, i) => <option key={sessionKey(session)} value={sessionKey(session)}>{sessionLabel(session, i)}</option>)}
             </select></label>
             {outside && <span>Outside this session's padded time window.</span>}
-            {pairingIncomplete ? <span>Complete date pairing to assign photos.</span> : manualMove ? <button onClick={() => setMoves(old => { const next = { ...old }; delete next[photo.uri]; return next; })}>Reset to suggestion</button> : v.suggestion.status === 'suggested' ? <span>Suggested by {v.suggestion.method} from {v.baselineSource}; review before use.</span> : v.suggestion.status === 'ambiguous' ? <span>The grouping is ambiguous; choose a dive manually.</span> : <span>No suggested dive; choose one manually if appropriate.</span>}
+            {pairingIncomplete ? <span>Complete date pairing to assign photos.</span> : rescanRequired.has(photo.uri) ? <span>Rescan this photo before changing its assignment.</span> : manualMove ? <button disabled={!canChangeAssignment(photo)} onClick={() => resetAssignment(photo)}>Reset to suggestion</button> : v.suggestion.status === 'suggested' ? <span>Suggested by {v.suggestion.method} from {v.baselineSource}; review before use.</span> : v.suggestion.status === 'ambiguous' ? <span>The grouping is ambiguous; choose a dive manually.</span> : <span>No suggested dive; choose one manually if appropriate.</span>}
             <span className="badge">{historyLabel(photo, history[photo.uri])}</span>
             {history[photo.uri]?.candidates?.length > 0 && <ul>{history[photo.uri].candidates.map((candidate, i) => <li key={candidate.id || i}>Possible baseline: {candidate.originalFileName || 'name unknown'} · {candidate.originalCaptureTime || 'time unknown'}</li>)}</ul>}
           </div></div>

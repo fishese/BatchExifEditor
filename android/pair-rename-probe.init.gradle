@@ -1,0 +1,44 @@
+// From android/, build the x86_64 emulator APKs with:
+// gradlew --init-script pair-rename-probe.init.gradle -PpmePhonePickerAcceptance=true :app:assembleDebug :app:assembleDebugAndroidTest
+// Install both APKs on the chosen emulator. Run PairRenameSyscallInstrumentedTest with
+// am instrument -w -e pmePairRenameSyscallProbe true -e class cc.fishese.photometadataeditor.PairRenameSyscallInstrumentedTest
+// and the runner cc.fishese.photometadataeditor.phoneacceptance.test/androidx.test.runner.AndroidJUnitRunner.
+
+gradle.beforeProject { project ->
+    if (project.path != ':app') return
+
+    project.pluginManager.withPlugin('com.android.application') {
+        if (project.findProperty('pmePhonePickerAcceptance') != 'true'
+                || project.findProperty('pmeExifInternalRelease') == 'true'
+                || project.findProperty('pmeWriteAcceptance') == 'true'
+                || project.findProperty('pmeMtimePrototype') == 'true') {
+            throw new GradleException('The paired rename syscall probe requires the isolated preview test variant')
+        }
+
+        def android = project.extensions.getByName('android')
+        def source = project.file('src/androidTest/cpp/pair_rename_syscall_probe.c')
+        def generated = project.layout.buildDirectory.dir('pair-rename-syscall-probe/jniLibs')
+        def compileProbe = project.tasks.register('compilePairRenameSyscallProbe', Exec) {
+            inputs.file(source)
+            outputs.dir(generated)
+            doFirst {
+                def host = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+                def windows = host.startsWith('windows')
+                def hostTag = windows ? 'windows-x86_64' : host.startsWith('mac') ? 'darwin-x86_64' : 'linux-x86_64'
+                def clang = new File(android.sdkDirectory,
+                    "ndk/27.0.12077973/toolchains/llvm/prebuilt/${hostTag}/bin/clang${windows ? '.exe' : ''}")
+                if (!clang.isFile()) throw new GradleException('Android NDK 27.0.12077973 is required for the syscall probe')
+                def library = generated.get().file('x86_64/libpme_pair_rename_probe.so').asFile
+                library.parentFile.mkdirs()
+                commandLine clang, '--target=x86_64-linux-android30', '-shared', '-fPIC', '-fvisibility=hidden',
+                    '-Wall', '-Wextra', '-Werror', '-Wl,-z,max-page-size=16384', '-Wl,-z,common-page-size=16384',
+                    source, '-o', library
+            }
+        }
+
+        android.sourceSets.androidTest.jniLibs.srcDir(generated)
+        project.tasks.matching { it.name == 'mergeDebugAndroidTestJniLibFolders' }.configureEach {
+            dependsOn(compileProbe)
+        }
+    }
+}
