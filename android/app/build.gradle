@@ -1,0 +1,137 @@
+apply plugin: 'com.android.application'
+
+def mtimePrototype = project.findProperty("pmeMtimePrototype") == "true"
+def phonePickerAcceptance = project.findProperty("pmePhonePickerAcceptance") == "true"
+def writeAcceptance = project.findProperty("pmeWriteAcceptance") == "true"
+def exifInternalRelease = project.findProperty("pmeExifInternalRelease") == "true"
+def releaseStateProbe = project.findProperty("pmeReleaseStateProbe") == "true"
+
+if (releaseStateProbe && !exifInternalRelease) {
+    throw new GradleException("pmeReleaseStateProbe requires pmeExifInternalRelease")
+}
+
+if (exifInternalRelease && (mtimePrototype || phonePickerAcceptance || writeAcceptance)) {
+    throw new GradleException("pmeExifInternalRelease cannot be combined with pmeMtimePrototype, pmePhonePickerAcceptance, or pmeWriteAcceptance")
+}
+if (exifInternalRelease && !providers.gradlePropertiesPrefixedBy("android.injected.signing.").get().isEmpty()) {
+    throw new GradleException("pmeExifInternalRelease cannot use injected signing configuration")
+}
+
+def signingProperties = new Properties()
+def signingFile = new File(rootProject.projectDir.parentFile, 'keystore.properties')
+if (exifInternalRelease && !signingFile.isFile()) {
+    throw new GradleException("pmeExifInternalRelease requires the project-root keystore.properties signing configuration")
+}
+if (!phonePickerAcceptance && signingFile.exists()) { signingFile.withInputStream { signingProperties.load(it) } }
+if (exifInternalRelease) {
+    def requiredSigningProperties = ['storeFile', 'storePassword', 'keyAlias', 'keyPassword']
+    if (!requiredSigningProperties.every { signingProperties.getProperty(it)?.trim() }) {
+        throw new GradleException("pmeExifInternalRelease requires storeFile, storePassword, keyAlias, and keyPassword in keystore.properties")
+    }
+}
+
+android {
+    namespace = "cc.fishese.photometadataeditor"
+    compileSdk = rootProject.ext.compileSdkVersion
+    buildFeatures { buildConfig true }
+    if (releaseStateProbe) testBuildType = "release"
+    if (mtimePrototype) {
+        ndkVersion "27.0.12077973"
+        externalNativeBuild {
+            cmake {
+                path file("src/main/cpp/CMakeLists.txt")
+                version "3.22.1"
+            }
+        }
+    }
+    defaultConfig {
+        applicationId "cc.fishese.photometadataeditor"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode 1
+        versionName "1.0"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField "boolean", "WRITE_ACCEPTANCE", "false"
+        buildConfigField "boolean", "MTIME_PROTOTYPE", "false"
+        aaptOptions {
+             // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
+             // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+    signingConfigs {
+        projectSigning {
+            if (!phonePickerAcceptance && signingFile.exists()) {
+                def configuredStore = new File(signingProperties.getProperty('storeFile'))
+                storeFile configuredStore.isAbsolute() ? configuredStore : new File(rootProject.projectDir.parentFile, configuredStore.path)
+                storePassword signingProperties.getProperty('storePassword')
+                keyAlias signingProperties.getProperty('keyAlias')
+                keyPassword signingProperties.getProperty('keyPassword')
+            }
+        }
+    }
+    buildTypes {
+        debug {
+            if (phonePickerAcceptance) {
+                applicationIdSuffix ".phoneacceptance"
+            } else {
+                signingConfig signingFile.exists() ? signingConfigs.projectSigning : null
+            }
+            buildConfigField "boolean", "WRITE_ACCEPTANCE", writeAcceptance.toString()
+            buildConfigField "boolean", "MTIME_PROTOTYPE", mtimePrototype.toString()
+        }
+        release {
+            if (exifInternalRelease) {
+                signingConfig signingConfigs.projectSigning
+                buildConfigField "boolean", "WRITE_ACCEPTANCE", "true"
+            }
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+        }
+    }
+}
+
+if (exifInternalRelease) {
+    // Keep each write-enabled sideload candidate distinct from the preview
+    // and the earlier internal candidate installed on the phone.
+    androidComponents {
+        onVariants(selector().withBuildType("release")) { variant ->
+            variant.outputs.each { output ->
+                output.versionCode.set(5)
+                output.versionName.set("1.0-exif-internal.4")
+            }
+        }
+    }
+}
+
+repositories {
+    flatDir{
+        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+    }
+}
+
+dependencies {
+    implementation 'androidx.exifinterface:exifinterface:1.4.2'
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation project(':capacitor-android')
+    testImplementation "junit:junit:$junitVersion"
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+    // Platform mock resolver is used only by the isolated restore-race fixture.
+    androidTestCompileOnly files("${android.sdkDirectory}/platforms/android-${android.compileSdk}/optional/android.test.mock.jar")
+    implementation project(':capacitor-cordova-android-plugins')
+}
+
+apply from: 'capacitor.build.gradle'
+
+try {
+    def servicesJSON = file('google-services.json')
+    if (servicesJSON.text) {
+        apply plugin: 'com.google.gms.google-services'
+    }
+} catch(Exception e) {
+    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+}

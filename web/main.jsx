@@ -1,0 +1,1358 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { importDiveFrame } from '../src/diveframe.js';
+import { handleSessionJsonResult } from '../src/session-json-import.js';
+import { Capacitor, registerPlugin } from '@capacitor/core';
+import { estimateCameraError, exifWallTime, validatedAnchorClock, wallTimeNanoseconds } from '../src/time-and-assignment.js';
+import { createReviewSnapshot } from '../src/review-snapshot.js';
+import { filterReviewFiles } from '../src/review-filter.js';
+import { alignWallTime, dayShiftForDates, filenameTimeEstimate, matchingSessionWallTime, relativeDayShift, suggestRelativeAssignment, suggestSequenceAssignments } from '../src/relative-matching.js';
+import { estimateRenames } from '../src/rename-estimates.js';
+import { sessionKey, removeSessionAssignments } from '../src/session-identity.js';
+import { lockRescannedSources, restoreMoves } from '../src/resume-batch.js';
+import { nativeHistoryIndex, openHistoryIndex } from '../src/history-index.js';
+import { lookupHistory } from '../src/history-lookup.js';
+import { editSession } from '../src/session-edit.js';
+import { confirmBaseline, baselineForPhoto, embeddedBaselineForPhoto } from '../src/baseline-review.js';
+import { duplicateDiffs, prepareSessionImport, replaceDuplicate } from '../src/import-reconciliation.js';
+import { compareOriginalFingerprints, normalizeOriginalAccess, normalizeSourceRechecks } from '../src/original-recheck.js';
+import { effectiveSessionZone, sessionZoneContext } from '../src/session-zones.js';
+import { getDeviceTimeZone, initialSiteZone } from '../src/timezone.js';
+import { draftRequest } from '../src/draft-request.js';
+import { draftInventorySnapshot, runDraftOperation, timestampEvidenceWarning } from '../src/draft-inventory.js';
+import { batchAttemptReasonText, canReviewSavedBatch, describeSavedAttempt, preflightStopText, validateBatchResult } from '../src/batch-attempt.js';
+import { acknowledgeSourceRescan, checkSourceMutationCanStart, createSourceMutation, observeSourceMutation, persistSelectionWithMutationLocks, readSourceMutation, sourceMutationUris, withSourceMutation } from '../src/source-mutations.js';
+import './style.css';
+const PhotoBrowser = registerPlugin('PhotoBrowser');
+const gpsLabel = gps => gps ? `${gps.latitude.toFixed(6)}, ${gps.longitude.toFixed(6)}` : 'not available';
+const originalAccessLabel = state => ({ 'original bytes fingerprinted': 'Original bytes read and fingerprinted', 'permission required': 'Permission or photo access needed', 'source changed': 'Source changed; rescan before review', 'source unknown': 'Source details unavailable; rescan or choose it again', unsupported: 'Original-byte access is not supported for this photo', unavailable: 'Photo or original-byte access unavailable' })[state] || 'Not checked';
+const originalComparisonLabel = state => ({ matched: 'Bytes matched the previous fingerprint at recheck', changed: 'Bytes or source details changed; rescan before review', inconclusive: 'Could not compare this photo; check access and rescan' })[state] || '';
+const bytesLabel = value => Number.isSafeInteger(value) && value >= 0 ? `${value} bytes` : 'unavailable';
+const sumKnownBytes = (items, field) => items.reduce((total, item) => {
+  const value = item[field];
+  return total !== null && Number.isSafeInteger(value) && value >= 0 && total <= Number.MAX_SAFE_INTEGER - value ? total + value : null;
+}, 0);
+const offsetLabel = minutes => `UTC${minutes < 0 ? '-' : '+'}${String(Math.floor(Math.abs(minutes) / 60)).padStart(2, '0')}:${String(Math.abs(minutes) % 60).padStart(2, '0')}`;
+const historyLabel = (photo, result) => photo.metadataStatus === 'unreadable' ? 'Metadata unreadable · history unchecked' : photo.provenance === 'detected' ? 'Embedded provenance detected · review required' : photo.provenance === 'invalid' ? 'Incomplete or unsupported XMP · review required' : result?.status === 'possible prior edit — review' ? 'Possible prior edit · review required' : result?.status === 'no local match found' ? 'No local match · history still uncertain' : 'Prior edit status unchecked';
+function DraftSpaceEstimate({ estimate }) {
+  const { knownBytes, unknownSizes } = estimate;
+  if (knownBytes === 0 && unknownSizes === 0) return null;
+  return <p>The app storage estimate for new drafts of assigned photos is{' '}
+    <strong>{knownBytes === null ? 'too large to total' : knownBytes === 0 ? 'unavailable' : bytesLabel(knownBytes)}</strong>.
+    {unknownSizes > 0 && <> The estimate excludes {unknownSizes} assigned {unknownSizes === 1 ? 'photo' : 'photos'} with unknown or unusable sizes.</>}
+    {' '}The estimate allows four copies plus 2 MiB per photo. Available space can change, and app quotas and existing drafts affect how much fits.
+  </p>;
+}
+
+function DraftDetails({ result }) {
+  return <details><summary>View prepared changes</summary>
+    <span>Original camera time: {result.original}{result.subseconds ? `.${result.subseconds}` : ''}</span>
+    <span>Before this edit, capture time: {result.currentCaptureTimeState === 'reported' ? result.currentCaptureTime + (result.currentSubseconds ? '.' + result.currentSubseconds : '') : result.currentCaptureTimeState || 'unavailable'} · current offset: {result.currentOffsetState === 'reported' ? result.currentOffset : result.currentOffsetState || 'unavailable'}</span>
+    <span>Prepared EXIF capture time: {result.corrected}{result.subseconds ? `.${result.subseconds}` : ''} · {result.zone} · {result.offset}</span>
+    <span>Before this edit, location: {result.currentGpsState === 'reported' ? gpsLabel(result.currentGps) : result.currentGpsState || 'unavailable'}</span>
+    <span>GPS: {result.gpsAction === 'replace' ? `Replace with ${gpsLabel(result.gps)}` : 'Keep existing'}</span>
+    <span>Before this edit, EXIF description: {result.currentExifDescriptionState === 'reported' ? result.currentExifDescription || '(empty)' : result.currentExifDescriptionState || 'unavailable'}</span>
+    <span>Before this edit, XMP description: {result.currentXmpDescriptionState === 'reported' ? result.currentXmpDescription || '(empty)' : result.currentXmpDescriptionState || 'unavailable'}{result.currentXmpDescriptionAlternatives ? ` · ${result.currentXmpDescriptionAlternatives} language(s)` : ''}</span>
+    <span>XMP description: {result.description == null ? 'Keep existing' : result.description}</span>
+    <span>Filename: keep existing · prepared copy: {bytesLabel(result.stagedSize)}</span>
+  </details>;
+}
+function Thumbnail({ uri }) {
+  const node = useRef(null);
+  const [url, setUrl] = useState('');
+  useEffect(() => {
+    let active = true;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        observer.disconnect();
+        PhotoBrowser.thumbnail({ uri }).then(result => { if (active) setUrl(result.data); }).catch(() => {});
+      }
+    }, { rootMargin: '150px' });
+    if (node.current) observer.observe(node.current);
+    return () => { active = false; observer.disconnect(); };
+  }, [uri]);
+  return <span ref={node} className="thumbnail">{url ? <img src={url} alt=""/> : 'JPEG'}</span>;
+}
+
+const PHOTO_PAGE_SIZE = 96;
+const REVIEW_PAGE_SIZE = 100;
+function PageControls({ page, count, size, onChange, label }) {
+  if (count <= size) return null;
+  const pages = Math.ceil(count / size);
+  return <div className="actions" aria-label={label}><span>Showing {page * size + 1}–{Math.min((page + 1) * size, count)} of {count}</span><button type="button" disabled={page === 0} onClick={() => onChange(page - 1)}>Previous</button><button type="button" disabled={page + 1 >= pages} onClick={() => onChange(page + 1)}>Next</button></div>;
+}
+function PagedRows({ items, label, render }) {
+  const [requestedPage, setRequestedPage] = useState(0);
+  const page = Math.min(requestedPage, Math.max(0, Math.ceil(items.length / REVIEW_PAGE_SIZE) - 1));
+  return <><PageControls page={page} count={items.length} size={REVIEW_PAGE_SIZE} onChange={setRequestedPage} label={`${label} pages`}/><ul className="sessions">{items.slice(page * REVIEW_PAGE_SIZE, (page + 1) * REVIEW_PAGE_SIZE).map(render)}</ul></>;
+}
+function PhotoGrid({ items, selected, onSelect, label }) {
+  const [requestedPage, setRequestedPage] = useState(0);
+  const page = Math.min(requestedPage, Math.max(0, Math.ceil(items.length / PHOTO_PAGE_SIZE) - 1));
+  const visible = items.slice(page * PHOTO_PAGE_SIZE, (page + 1) * PHOTO_PAGE_SIZE);
+  return <><PageControls page={page} count={items.length} size={PHOTO_PAGE_SIZE} onChange={setRequestedPage} label={`${label} photo pages`}/><div className="photo-grid">{visible.map(({ photo }) => <button type="button" className="photo-tile" key={photo.uri} aria-label={`View details for ${photo.name}`} aria-pressed={selected === photo.uri} onClick={() => onSelect(photo.uri)}><Thumbnail uri={photo.uri}/><span title={photo.name}>{photo.name}</span></button>)}</div></>;
+}
+
+function App() {
+  const deviceZone = getDeviceTimeZone();
+  const [sessions, setSessions] = useState(() => {
+    try { const saved = JSON.parse(localStorage.getItem('pme.sessions.v1') || '[]'); return Array.isArray(saved) ? saved : []; }
+    catch { return []; }
+  });
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [duplicateReviews, setDuplicateReviews] = useState([]);
+  const [pendingImport, setPendingImport] = useState(null);
+  const pendingImportRef = useRef(null);
+  const [nativeImport, setNativeImport] = useState(null);
+  const importStarting = useRef(false);
+  const importSettling = useRef(false);
+  const importRevision = useRef(0);
+  const handledNativeImport = useRef(null);
+  const [name, setName] = useState('');
+  const [start, setStart] = useState('');
+  const [duration, setDuration] = useState('');
+  const [latitude, setLatitude] = useState('');
+  const [longitude, setLongitude] = useState('');
+  const [description, setDescription] = useState('');
+  const [manual, setManual] = useState(false);
+  const [editingKey, setEditingKey] = useState(null);
+  const originalStart = useRef('');
+  const [photos, setPhotos] = useState([]);
+  const currentPhotos = useRef(photos);
+  currentPhotos.current = photos;
+  const ownSourceMutation = useRef(false);
+  const pendingSourceMutation = useRef(null);
+  const [rescanRequired, setRescanRequired] = useState(() => {
+    try {
+      pendingSourceMutation.current = readSourceMutation(localStorage);
+      const batch = JSON.parse(localStorage.getItem('pme.batch.v1') || 'null');
+      return new Set([...(Array.isArray(batch?.needsRescan) ? batch.needsRescan.filter(uri => typeof uri === 'string') : []),
+        ...sourceMutationUris(pendingSourceMutation.current, batch?.sources || [])]);
+    }
+    catch { return new Set(); }
+  });
+  const rescanRequiredRef = useRef(rescanRequired);
+  rescanRequiredRef.current = rescanRequired;
+  const [orphanRaws, setOrphanRaws] = useState([]);
+  const [occupiedNames, setOccupiedNames] = useState([]);
+  const [folder, setFolder] = useState('');
+  const [selectionMode, setSelectionMode] = useState('folder');
+  const [activeFolderUri, setActiveFolderUri] = useState('');
+  const [activePhotoUris, setActivePhotoUris] = useState([]);
+  const [rememberedBatch, setRememberedBatch] = useState(() => { try { return JSON.parse(localStorage.getItem('pme.batch.v1') || 'null'); } catch { return null; } });
+  const savedPhotoPermissions = useRef(Array.isArray(rememberedBatch?.photoUris) ? rememberedBatch.photoUris : []);
+  const [scanning, setScanning] = useState(false);
+  const [updatingAccess, setUpdatingAccess] = useState(false);
+  const [offset, setOffset] = useState('0');
+  const [anchorClock, setAnchorClock] = useState(null);
+  const [datePairing, setDatePairing] = useState(null);
+  const [anchorUri, setAnchorUri] = useState('');
+  const [anchorActual, setAnchorActual] = useState('');
+  const [confirmedLocal, setConfirmedLocal] = useState(false);
+  const [siteZone, setSiteZone] = useState(() => initialSiteZone(deviceZone));
+  const [confirmedZone, setConfirmedZone] = useState(false);
+  const [confirmedZoneRevision, setConfirmedZoneRevision] = useState(null);
+  const [zoneSuggestions, setZoneSuggestions] = useState(() => { try { const saved = JSON.parse(localStorage.getItem('pme.sessionZones.v1') || '{}'); return saved && typeof saved === 'object' && !Array.isArray(saved) ? saved : {}; } catch { return {}; } });
+  const [zoneConfirmations, setZoneConfirmations] = useState({});
+  const [moves, setMoves] = useState({});
+  const [matchingMode, setMatchingMode] = useState('sequence');
+  const [batchGap, setBatchGap] = useState('');
+  const [selectedPhotoUri, setSelectedPhotoUri] = useState('');
+  const photoDetailRef = useRef(null);
+  const [gpsMode, setGpsMode] = useState('replace');
+  const [renameEnabled, setRenameEnabled] = useState(false);
+  const [snapshot, setSnapshot] = useState(null);
+  const [reviewFilter, setReviewFilter] = useState('all');
+  const [reviewPage, setReviewPage] = useState(0);
+  const [anchorExpanded, setAnchorExpanded] = useState(false);
+  const [rechecks, setRechecks] = useState({});
+  const [originalChecks, setOriginalChecks] = useState({});
+  const [originalComparisons, setOriginalComparisons] = useState({});
+  const [checkingOriginal, setCheckingOriginal] = useState(false);
+  const [cancellingOriginal, setCancellingOriginal] = useState(false);
+  const [originalProgress, setOriginalProgress] = useState(null);
+  const [storageHints, setStorageHints] = useState(null);
+  const [draftInventory, setDraftInventory] = useState({ items: [], timestampEvidenceStatus: null });
+  const draftItems = draftInventory.items;
+  const draftStorageWarning = timestampEvidenceWarning(draftInventory);
+  const [draftOutcomes, setDraftOutcomes] = useState({});
+  const [localDraftWorking, setDraftWorking] = useState(false);
+  const [draftProgress, setDraftProgress] = useState(null);
+  const [draftMessage, setDraftMessage] = useState('');
+  const [draftReopened, setDraftReopened] = useState({});
+  const [batchSelection, setBatchSelection] = useState([]);
+  const [batchReview, setBatchReview] = useState(null);
+  const [writeAvailability, setWriteAvailability] = useState(null);
+  const writeAvailable = writeAvailability?.enabled === true;
+  const writeUnavailableReason = typeof writeAvailability?.reason === 'string' ? writeAvailability.reason.trim() : '';
+  const [editNotificationsEnabled, setEditNotificationsEnabled] = useState(true);
+  const ownBatchAwait = useRef(false);
+  const [batchWriting, setBatchWriting] = useState(false);
+  const draftWorking = localDraftWorking || batchWriting;
+  const [batchStopping, setBatchStopping] = useState(false);
+  const [batchProgress, setBatchProgress] = useState(0);
+  const [batchTotal, setBatchTotal] = useState(0);
+  const [batchResult, setBatchResult] = useState(null);
+  const [batchHistory, setBatchHistory] = useState(null);
+  const batchWritingRef = useRef(false);
+  const draftGeneration = useRef(0);
+  const draftRunning = useRef(false);
+  const draftOperationBusy = () => draftRunning.current || batchWritingRef.current;
+  const draftCancel = useRef(false);
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let active = true, serviceManaged = false, polling = false;
+    PhotoBrowser.writeAvailability().then(result => {
+      if (active) {
+        setWriteAvailability(result);
+        setEditNotificationsEnabled(result?.notificationsEnabled !== false);
+      }
+    }).catch(() => {});
+    const sync = async () => {
+      if (polling) return;
+      polling = true;
+      try {
+        let requested = null;
+        try { if (!ownSourceMutation.current) requested = readSourceMutation(localStorage); }
+        catch { pendingSourceMutation.current = { invalid: true, fallback: true, uris: [] }; }
+        const status = await PhotoBrowser.batchWriteStatus({ abandonMutationId: requested?.id });
+        if (!active) return;
+        try {
+          pendingSourceMutation.current = observeSourceMutation(localStorage, requested, status, ownSourceMutation.current,
+            invalidateOwnSourcePreview, currentPhotos.current);
+        } catch { pendingSourceMutation.current = { invalid: true, fallback: true, uris: [] }; }
+        if (status.running) {
+          serviceManaged = true; batchWritingRef.current = true;
+          setBatchWriting(true); setBatchStopping(status.stopping === true);
+          setBatchProgress(status.completed || 0); setBatchTotal(status.total || 0);
+          if (status.timedOut) setDraftMessage('Android ended foreground execution. The batch is stopping; check saved batches and write records.');
+        } else if (serviceManaged && !ownBatchAwait.current) {
+          serviceManaged = false; batchWritingRef.current = false;
+          setBatchWriting(false); setBatchStopping(false);
+          if (!draftRunning.current) setDraftMessage('The batch is no longer running. Check saved batches and write records for its recorded results.');
+        }
+      } catch { /* Older or unavailable bridge: saved records remain available. */ }
+      finally { polling = false; }
+    };
+    sync(); const timer = setInterval(sync, 1000);
+    document.addEventListener('visibilitychange', sync);
+    return () => { active = false; clearInterval(timer); document.removeEventListener('visibilitychange', sync); };
+  }, []);
+  const [history, setHistory] = useState({});
+  const [baselines, setBaselines] = useState({});
+  const [baselineDrafts, setBaselineDrafts] = useState({});
+  const [baselineErrors, setBaselineErrors] = useState({});
+  const [checkingHistory, setCheckingHistory] = useState(false);
+  const [historyProgress, setHistoryProgress] = useState(null);
+  const [zoneResults, setZoneResults] = useState({});
+  const [zoneChoices, setZoneChoices] = useState({});
+  const [mtimeEnabled, setMtimeEnabled] = useState(false);
+  const [resolvingZones, setResolvingZones] = useState(false);
+  const zoneGeneration = useRef(0);
+  const historyController = useRef(null);
+  useEffect(() => { historyController.current?.abort(); setHistory({}); setBaselines({}); setBaselineDrafts({}); setBaselineErrors({}); }, [photos]);
+  const snapshotRef = useRef(snapshot);
+  const originalGeneration = useRef(0);
+  const originalCancel = useRef(false);
+  const originalRunning = useRef(false);
+  const originalInFlight = useRef(false);
+  const originalMode = useRef(null);
+  snapshotRef.current = snapshot;
+  useEffect(() => {
+    originalGeneration.current++; setOriginalChecks({}); setOriginalComparisons({});
+    if (Capacitor.isNativePlatform()) PhotoBrowser.cancelOriginalAccess().catch(() => {});
+  }, [snapshot]);
+  useEffect(() => {
+    draftGeneration.current++; setDraftOutcomes({}); setBatchSelection([]); setBatchReview(null);
+    if (draftRunning.current && !batchWritingRef.current && !ownSourceMutation.current && Capacitor.isNativePlatform()) {
+      draftCancel.current = true;
+      PhotoBrowser.cancelDraftReview().catch(() => {});
+    }
+  }, [snapshot]);
+  useEffect(() => {
+    const invalidate = () => {
+      originalGeneration.current++; setOriginalChecks({}); setOriginalComparisons({});
+      if (originalRunning.current) setCancellingOriginal(true);
+      draftGeneration.current++; draftCancel.current = true; setDraftOutcomes({}); setDraftReopened({}); setBatchSelection([]); setBatchReview(null); setBatchHistory(null);
+      if (draftRunning.current && !batchWritingRef.current && !ownSourceMutation.current && Capacitor.isNativePlatform()) PhotoBrowser.cancelDraftReview().catch(() => {});
+    };
+    const clear = () => { if (document.hidden) invalidate(); };
+    let active = true, listener;
+    document.addEventListener('visibilitychange', clear);
+    if (Capacitor.isNativePlatform()) PhotoBrowser.addListener('appPaused', invalidate).then(handle => { if (active) listener = handle; else handle.remove(); });
+    return () => { active = false; listener?.remove(); document.removeEventListener('visibilitychange', clear); };
+  }, []);
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let active = true;
+    PhotoBrowser.listDraftReviews().then(result => {
+      if (active) setDraftInventory(previous => draftInventorySnapshot(result, previous.items));
+    }).catch(() => {
+      if (active) setDraftInventory(previous => draftInventorySnapshot(null, previous.items));
+    });
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let active = true, listener;
+    PhotoBrowser.addListener('originalCheckProgress', value => { if (active) setOriginalProgress(value); }).then(handle => { if (active) listener = handle; else handle.remove(); });
+    return () => { active = false; listener?.remove(); };
+  }, []);
+  useEffect(() => { if (selectedPhotoUri) photoDetailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }, [selectedPhotoUri]);
+  useEffect(() => { setSelectedPhotoUri(current => photos.some(photo => photo.uri === current) ? current : ''); }, [photos]);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  useEffect(() => {
+    try { localStorage.setItem('pme.sessions.v1', JSON.stringify(sessions)); }
+    catch { setError('Could not save sessions on this device.'); }
+  }, [sessions]);
+  useEffect(() => { try { localStorage.setItem('pme.sessionZones.v1', JSON.stringify(zoneSuggestions)); } catch { setError('Could not save session timezone suggestions.'); } }, [zoneSuggestions]);
+  useEffect(() => {
+    if (!activeFolderUri && !activePhotoUris.length) return;
+    const value = { ...(activeFolderUri ? { folderUri: activeFolderUri } : { photoUris: activePhotoUris }), sources: photos.map(p => ({ uri: p.uri, size: p.size, modified: p.modified })), moves, needsRescan: [...rescanRequired], offset, anchorClock, datePairing, gpsMode, renameEnabled, mtimeEnabled, matchingMode, batchGap };
+    try {
+      setRememberedBatch(persistSelectionWithMutationLocks(localStorage, value));
+      const current = new Set(activeFolderUri ? [] : activePhotoUris);
+      const noLongerUsed = savedPhotoPermissions.current.filter(uri => typeof uri === 'string' && uri.startsWith('content://') && !current.has(uri));
+      savedPhotoPermissions.current = activeFolderUri ? [] : activePhotoUris;
+      if (noLongerUsed.length && Capacitor.isNativePlatform()) {
+        setUpdatingAccess(true);
+        PhotoBrowser.forgetPhotos({ uris: noLongerUsed }).catch(() => setError('Could not release some previously saved photo access.')).finally(() => setUpdatingAccess(false));
+      }
+    } catch { setError('Could not save the current photo session.'); }
+  }, [activeFolderUri, activePhotoUris, photos, moves, rescanRequired, offset, anchorClock, datePairing, gpsMode, renameEnabled, mtimeEnabled, matchingMode, batchGap]);
+  function importText(text, nativeId = null) {
+    if (pendingImportRef.current) throw new Error('Finish the current session import before importing another file.');
+    if (nativeId && sessionsRef.current.some(session => session.origin?.sourceId === nativeId)) return true;
+    const imported = importDiveFrame(text, nativeId || crypto.randomUUID());
+    if (!imported.length) throw new Error('The import contains no sessions.');
+    if (sessionsRef.current.length || nativeId) {
+      const pending = { sessions: imported, nativeId };
+      pendingImportRef.current = pending; setPendingImport(pending);
+      setNotice(''); setError('');
+      if (sessionsRef.current.length) return false;
+      return applyImport(imported, 'replace', nativeId);
+    }
+    return applyImport(imported, 'replace');
+  }
+  function applyImport(imported, mode, nativeId) {
+    const previous = sessionsRef.current;
+    const result = prepareSessionImport(previous, imported, mode);
+    let savedBatchText, clearedBatch;
+    if (result.resetAssignments) {
+      try {
+        savedBatchText = localStorage.getItem('pme.batch.v1');
+        const saved = JSON.parse(savedBatchText || 'null');
+        if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+          clearedBatch = { ...saved, moves: {} };
+          localStorage.setItem('pme.batch.v1', JSON.stringify(clearedBatch));
+        }
+      } catch { setError('Could not clear saved assignments. Sessions were not replaced.'); return false; }
+    }
+    if (nativeId) {
+      try { localStorage.setItem('pme.sessions.v1', JSON.stringify(result.sessions)); }
+      catch {
+        if (clearedBatch) {
+          try { localStorage.setItem('pme.batch.v1', savedBatchText); }
+          catch { setError('Could not save imported sessions or restore saved assignments.'); return false; }
+        }
+        setError('Could not save imported sessions on this device.');
+        return false;
+      }
+    }
+    if (result.resetAssignments) {
+      if (clearedBatch) setRememberedBatch(clearedBatch);
+      setMoves({}); setZoneSuggestions({}); setZoneConfirmations({});
+      setManual(false); setEditingKey(null);
+    }
+    setDuplicateReviews(duplicateDiffs(previous, result.duplicates));
+    sessionsRef.current = result.sessions;
+    setSessions(result.sessions);
+    if (result.resetAssignments || result.sessions.length !== previous.length) { setConfirmedLocal(false); setConfirmedZone(false); }
+    pendingImportRef.current = null; setPendingImport(null);
+    setNotice(result.duplicates.length ? `${result.duplicates.length} duplicate record(s) skipped; existing sessions were kept.` : `${imported.length} session(s) ${mode === 'replace' && previous.length ? 'replaced the previous sessions' : 'imported'}.`);
+    setError('');
+    return true;
+  }
+  function replaceImported(diff) {
+    const refreshed = duplicateDiffs(sessionsRef.current, [diff.incoming])[0];
+    if (!refreshed) { setDuplicateReviews(old => old.filter(item => item.currentKey !== diff.currentKey)); setNotice('The existing session is no longer available.'); return; }
+    if (refreshed.locallyEdited !== diff.locallyEdited || JSON.stringify(refreshed.changes) !== JSON.stringify(diff.changes)) {
+      setDuplicateReviews(old => old.map(item => item.currentKey === diff.currentKey ? refreshed : item));
+      setNotice('The existing session changed; review the updated differences before replacing it.'); return;
+    }
+    if (refreshed.locallyEdited && !window.confirm('Replace this session and discard its local edits?')) return;
+    const next = replaceDuplicate(sessionsRef.current, refreshed);
+    sessionsRef.current = next; setSessions(next);
+    setDuplicateReviews(old => old.filter(item => item.currentKey !== diff.currentKey));
+    setConfirmedLocal(false); setConfirmedZone(false);
+    setNotice('Session replaced with the selected imported record. Confirm its time settings again.');
+  }
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let active = true, listener;
+    async function receive() {
+      try { const result = await PhotoBrowser.readSharedImport(); if (active && result.text) importText(result.text); }
+      catch (e) { if (active) setError(e.message || 'Unable to read the shared file.'); }
+    }
+    PhotoBrowser.addListener('sharedImport', receive).then(handle => { if (active) listener = handle; else handle.remove(); });
+    receive();
+    return () => { active = false; listener?.remove(); };
+  }, []);
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let active = true, listener;
+    PhotoBrowser.addListener('photoSelectionRecovered', result => {
+      if (!active) return;
+      setScanning(false);
+      if (result.error) { setError(result.error); return; }
+      try { applySelectedPhotos(result); }
+      catch (e) { setError(e.message || 'Could not read the recovered photo selection.'); }
+    }).then(handle => { if (active) listener = handle; else handle.remove(); });
+    return () => { active = false; listener?.remove(); };
+  }, []);
+  async function importFile(event) {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    try {
+      if (file.size > 5_000_000) throw new Error('The file is too large.');
+      importText(await file.text());
+    } catch (e) { setError(e.message || 'Unable to read this file.'); }
+    event.target.value = '';
+  }
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let active = true, polling = false;
+    const poll = async () => {
+      if (document.hidden || polling || importStarting.current || importSettling.current || pendingImportRef.current) return;
+      polling = true;
+      const revision = importRevision.current;
+      try {
+        const result = await PhotoBrowser.readSessionJson();
+        if (!active || revision !== importRevision.current || pendingImportRef.current) return;
+        setNativeImport(result.id ? { id: result.id, status: result.status } : null);
+        if (!result.id) {
+          handledNativeImport.current = null;
+        } else if (handledNativeImport.current === result.id || handleSessionJsonResult(result, { importText, notice: setNotice, error: setError })) {
+          await finishNativeImport(result.id);
+        }
+      } catch { if (active && revision === importRevision.current) setError('Could not check pending session import.'); }
+      finally { polling = false; }
+    };
+    poll(); const timer = setInterval(poll, 1000);
+    document.addEventListener('visibilitychange', poll);
+    return () => { active = false; clearInterval(timer); document.removeEventListener('visibilitychange', poll); };
+  }, []);
+  async function selectSessionJson() {
+    if (importStarting.current || importSettling.current || nativeImport || pendingImportRef.current) return;
+    importRevision.current++;
+    importStarting.current = true; setError('');
+    try { setNativeImport(await PhotoBrowser.selectSessionJson()); }
+    catch (failure) { setError(failure.message || 'Could not select session JSON.'); }
+    finally { importStarting.current = false; }
+  }
+  async function finishNativeImport(id) {
+    importRevision.current++;
+    importSettling.current = true;
+    handledNativeImport.current = id;
+    try {
+      await PhotoBrowser.closeSessionJson({ id });
+      setNativeImport(current => current?.id === id ? null : current);
+    } catch {
+      setError('Could not close the pending session import. Try again.');
+    } finally {
+      importSettling.current = false;
+    }
+  }
+  function finishImportChoice(mode) {
+    const pending = pendingImportRef.current;
+    if (!pending || importSettling.current) return;
+    if (mode === 'cancel') {
+      pendingImportRef.current = null; setPendingImport(null); setNotice('Import cancelled.');
+    } else if (!applyImport(pending.sessions, mode, pending.nativeId)) {
+      return;
+    }
+    if (pending.nativeId) finishNativeImport(pending.nativeId);
+  }
+  function beginSessionEdit(session = null) {
+    setEditingKey(session ? sessionKey(session) : null);
+    setName(session?.site || '');
+    const local = session?.start?.localWallTime || '';
+    setStart(local); originalStart.current = local;
+    setDuration(session?.durationSeconds == null ? '' : String(session.durationSeconds / 60));
+    setLatitude(session?.gps?.latitude == null ? '' : String(session.gps.latitude));
+    setLongitude(session?.gps?.longitude == null ? '' : String(session.gps.longitude));
+    setDescription(session?.description || ''); setError(''); setManual(true);
+    requestAnimationFrame(() => document.getElementById('session-editor')?.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+  }
+  function saveSession(event) {
+    event.preventDefault();
+    if (!name.trim()) { setError('Enter a session name.'); return; }
+    const hasLat = latitude.trim() !== '', hasLon = longitude.trim() !== '';
+    const lat = Number(latitude), lon = Number(longitude), minutes = Number(duration);
+    if (hasLat !== hasLon || (hasLat && (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180))) { setError('Enter both valid latitude and longitude, or leave both blank.'); return; }
+    if (duration !== '' && (!Number.isFinite(minutes) || minutes < 0)) { setError('Duration must be zero or greater.'); return; }
+    const nextGps = hasLat ? { latitude: lat, longitude: lon, source: 'manual' } : null;
+    const nextDuration = duration === '' ? null : minutes * 60;
+    const startChanged = start !== originalStart.current;
+    if (editingKey) {
+      const updated = sessionsRef.current.map(session => {
+        if (sessionKey(session) !== editingKey) return session;
+        const gps = nextGps && session.gps?.latitude === lat && session.gps?.longitude === lon ? session.gps : nextGps;
+        return editSession(session, { site: name.trim(), startChanged, localWallTime: start, durationSeconds: nextDuration, gps, description });
+      });
+      sessionsRef.current = updated; setSessions(updated);
+    } else {
+      const updated = [...sessionsRef.current, { origin: { sourceType: 'manual', recordId: crypto.randomUUID() }, site: name.trim(), start: { localWallTime: start || null, basis: start ? 'local_unverified' : 'unknown', confirmationState: 'unconfirmed' }, gps: nextGps, durationSeconds: nextDuration, description }];
+      sessionsRef.current = updated; setSessions(updated);
+    }
+    setName(''); setStart(''); setDuration(''); setLatitude(''); setLongitude(''); setDescription(''); setManual(false); setEditingKey(null); setError(''); setConfirmedLocal(false); setConfirmedZone(false);
+  }
+  function removeSession(session) {
+    if (!window.confirm('Remove this session from this device?')) return;
+    const key = sessionKey(session);
+    const updated = sessionsRef.current.filter(item => sessionKey(item) !== key);
+    sessionsRef.current = updated; setSessions(updated);
+    setMoves(old => removeSessionAssignments(old, key));
+    setZoneSuggestions(old => Object.fromEntries(Object.entries(old).filter(([id]) => id !== key)));
+    setZoneConfirmations(old => Object.fromEntries(Object.entries(old).filter(([id]) => id !== key)));
+    setConfirmedLocal(false); setConfirmedZone(false);
+  }
+  function changeSiteZone(value) {
+    setSiteZone(value);
+    setConfirmedZone(false);
+    try { localStorage.setItem('pme.preferredZone', value); } catch {}
+  }
+  function setSessionZoneConfirmation(session, checked) {
+    const key = sessionKey(session), zone = typeof zoneSuggestions[key] === 'string' ? zoneSuggestions[key].trim() : '';
+    if (checked) {
+      try { if (!zone) throw new Error(); new Intl.DateTimeFormat('en', { timeZone: zone }); }
+      catch { setError('Enter a valid IANA timezone for this session.'); return; }
+      setZoneConfirmations(old => ({ ...old, [key]: { zone, context: sessionZoneContext(session), revision: zoneBatchRevision } }));
+      setError('');
+    } else setZoneConfirmations(old => Object.fromEntries(Object.entries(old).filter(([id]) => id !== key)));
+  }
+  function setSessionZoneSuggestion(session, value) {
+    const key = sessionKey(session);
+    setZoneSuggestions(old => value === '' ? Object.fromEntries(Object.entries(old).filter(([id]) => id !== key)) : { ...old, [key]: value });
+    setZoneConfirmations(old => Object.fromEntries(Object.entries(old).filter(([id]) => id !== key)));
+  }
+  async function chooseFolder() {
+    if (updatingAccess) return;
+    if (!Capacitor.isNativePlatform()) { setError('Folder scanning is available in the Android app.'); return; }
+    setScanning(true); setError('');
+    try {
+      const mutationAtStart = readSourceMutation(localStorage);
+      const result = await PhotoBrowser.chooseFolder();
+      const remaining = acknowledgeSourceRescan(localStorage, mutationAtStart, result.photos);
+      setSelectionMode('folder'); setActivePhotoUris([]);
+      setPhotos(result.photos); setOrphanRaws(result.orphanRaws || []); setOccupiedNames(result.occupiedNames || []); setFolder(result.folder); setMoves(rescanRequiredRef.current.size || remaining.length ? Object.fromEntries(result.photos.map(photo => [photo.uri, ''])) : {}); setOffset('0'); setConfirmedLocal(false); setConfirmedZone(false);
+      setAnchorClock(null);
+      setDatePairing(null);
+      setActiveFolderUri(result.persisted ? result.folderUri : '');
+      if (rescanRequiredRef.current.size || remaining.length) setNotice(`The selected photos start unassigned for review.${!result.persisted ? ' Folder access is temporary; choose it again after restarting.' : ''}`);
+      else if (!result.persisted) setNotice('Folder access is temporary; choose it again after restarting.');
+      setRescanRequired(new Set(remaining));
+    }
+    catch (e) { if (!String(e.message).includes('cancelled')) setError(e.message || 'Could not scan folder.'); }
+    finally { setScanning(false); }
+  }
+  async function choosePhotos() {
+    if (updatingAccess) return;
+    if (!Capacitor.isNativePlatform()) { setError('Photo selection is available in the Android app.'); return; }
+    setScanning(true); setError('');
+    try {
+      const mutationAtStart = readSourceMutation(localStorage);
+      const result = await PhotoBrowser.choosePhotos();
+      applySelectedPhotos(result, mutationAtStart);
+    } catch (e) { if (!String(e.message).includes('cancelled')) setError(e.message || 'Could not read selected photos.'); }
+    finally { setScanning(false); }
+  }
+  function applySelectedPhotos(result, mutationAtStart = null) {
+    const remaining = acknowledgeSourceRescan(localStorage, mutationAtStart, result.photos);
+    setSelectionMode('files'); setPhotos(result.photos); setOrphanRaws([]); setOccupiedNames([]); setFolder('Selected photos'); setActiveFolderUri(''); setActivePhotoUris(result.persisted ? result.photos.map(photo => photo.uri) : []); setMoves(rescanRequiredRef.current.size || remaining.length ? Object.fromEntries(result.photos.map(photo => [photo.uri, ''])) : {}); setOffset('0'); setRenameEnabled(false); setConfirmedLocal(false); setConfirmedZone(false);
+    setAnchorClock(null);
+    setDatePairing(null);
+    setNotice(`${result.photos.length} photo(s) selected${result.skipped ? `; ${result.skipped} file(s) unavailable or unsupported` : ''}. ${result.persisted ? 'Selection can be resumed after restarting.' : 'Access is temporary; select them again after restarting.'}${rescanRequiredRef.current.size || remaining.length ? ' The selected photos start unassigned for review.' : ''} Companion files have not been checked.`);
+    setRescanRequired(new Set(remaining));
+  }
+  function restoreBatchOptions(batch, allowRename, lockedSources) {
+    const savedAnchor = validatedAnchorClock(batch.anchorClock);
+    const trustedAnchor = savedAnchor && !lockedSources.has(savedAnchor.photoUri) ? savedAnchor : null;
+    const canRestoreOffset = batch.anchorClock == null || trustedAnchor !== null;
+    setOffset(canRestoreOffset && typeof batch.offset === 'string' ? batch.offset : '0');
+    setAnchorClock(trustedAnchor);
+    const pairing = batch.datePairing;
+    setDatePairing(pairing && typeof pairing === 'object' && !Array.isArray(pairing) ? {
+      photoUri: typeof pairing.photoUri === 'string' ? pairing.photoUri : '',
+      sessionId: typeof pairing.sessionId === 'string' ? pairing.sessionId : '',
+      photoDate: typeof pairing.photoDate === 'string' ? pairing.photoDate : null,
+      diveDate: typeof pairing.diveDate === 'string' ? pairing.diveDate : null,
+    } : null);
+    setGpsMode(['replace', 'keep'].includes(batch.gpsMode) ? batch.gpsMode : 'replace');
+    setRenameEnabled(allowRename && batch.renameEnabled === true);
+    setMtimeEnabled(batch.mtimeEnabled === true);
+    setMatchingMode(['sequence', 'clock'].includes(batch.matchingMode) ? batch.matchingMode : 'sequence');
+    setBatchGap(typeof batch.batchGap === 'string' ? batch.batchGap : '');
+    setConfirmedLocal(false); setConfirmedZone(false);
+  }
+  async function resumeFolder() {
+    if (updatingAccess) return;
+    if (!rememberedBatch?.folderUri) return;
+    setScanning(true); setError('');
+    try {
+      const mutationAtStart = readSourceMutation(localStorage);
+      const result = await PhotoBrowser.resumeFolder({ uri: rememberedBatch.folderUri });
+      const remaining = acknowledgeSourceRescan(localStorage, mutationAtStart, result.photos);
+      setSelectionMode('folder'); setActivePhotoUris([]);
+      const locked = new Set([...rescanRequiredRef.current, ...(rememberedBatch.needsRescan || []),
+        ...sourceMutationUris(mutationAtStart, result.photos), ...remaining]);
+      const restored = lockRescannedSources(restoreMoves(rememberedBatch, result.photos, new Set(sessions.map(sessionKey))), result.photos, locked);
+      setPhotos(result.photos); setOrphanRaws(result.orphanRaws || []); setOccupiedNames(result.occupiedNames || []); setFolder(result.folder); setActiveFolderUri(result.folderUri); setMoves(restored.moves);
+      restoreBatchOptions(rememberedBatch, true, locked);
+      setNotice(restored.dropped ? `${restored.dropped} assignment(s) need review because their sources or sessions changed.` : 'Folder rescanned. Confirm time settings again before matching.');
+      setRescanRequired(new Set(remaining));
+    } catch (e) { setError(e.message || 'Could not resume folder. Choose it again.'); }
+    finally { setScanning(false); }
+  }
+  async function resumePhotos() {
+    if (updatingAccess) return;
+    if (!Array.isArray(rememberedBatch?.photoUris) || !rememberedBatch.photoUris.length) return;
+    setScanning(true); setError('');
+    try {
+      const mutationAtStart = readSourceMutation(localStorage);
+      const result = await PhotoBrowser.resumePhotos({ uris: rememberedBatch.photoUris });
+      if (!result.photos.length) throw new Error('Saved photos are unavailable. Select them again or reconnect their storage.');
+      const remaining = acknowledgeSourceRescan(localStorage, mutationAtStart, result.photos);
+      const locked = new Set([...rescanRequiredRef.current, ...(rememberedBatch.needsRescan || []),
+        ...sourceMutationUris(mutationAtStart, result.photos), ...remaining]);
+      const restored = lockRescannedSources(restoreMoves(rememberedBatch, result.photos, new Set(sessions.map(sessionKey))), result.photos, locked);
+      setSelectionMode('files'); setPhotos(result.photos); setOrphanRaws([]); setOccupiedNames([]); setFolder('Selected photos'); setActiveFolderUri(''); setActivePhotoUris(rememberedBatch.photoUris); setMoves(restored.moves);
+      restoreBatchOptions(rememberedBatch, false, locked);
+      setNotice(`Saved photos rescanned.${result.skipped ? ` ${result.skipped} file(s) unavailable or access expired; select them again if needed.` : ''}${restored.dropped ? ` ${restored.dropped} assignment(s) need review because their sources or sessions changed.` : ''} Companion files have not been checked.`);
+      setRescanRequired(new Set(remaining));
+    } catch (e) { setError(e.message || 'Could not resume the saved photos.'); }
+    finally { setScanning(false); }
+  }
+  async function forgetPhotos() {
+    if (updatingAccess || scanning) return;
+    if (!Array.isArray(rememberedBatch?.photoUris) || !rememberedBatch.photoUris.length) return;
+    setScanning(true);
+    try {
+      await PhotoBrowser.forgetPhotos({ uris: rememberedBatch.photoUris });
+      localStorage.removeItem('pme.batch.v1');
+      const wasActive = activePhotoUris.length > 0 && activePhotoUris.length === rememberedBatch.photoUris.length && activePhotoUris.every(uri => rememberedBatch.photoUris.includes(uri));
+      savedPhotoPermissions.current = []; if (wasActive) setActivePhotoUris([]); setRememberedBatch(null);
+      if (wasActive || !photos.length) setRescanRequired(new Set());
+      if (wasActive) { setPhotos([]); setOrphanRaws([]); setOccupiedNames([]); setFolder(''); setMoves({}); setConfirmedLocal(false); setConfirmedZone(false); }
+      setNotice('Saved photo selection forgotten. The files were not changed.');
+    } catch { setError('Could not forget the saved photo selection or its permissions.'); }
+    finally { setScanning(false); }
+  }
+  async function forgetFolder() {
+    if (updatingAccess || scanning) return;
+    if (!rememberedBatch?.folderUri) return;
+    setScanning(true);
+    try {
+      await PhotoBrowser.forgetFolder({ uri: rememberedBatch.folderUri });
+      localStorage.removeItem('pme.batch.v1');
+      const wasActive = activeFolderUri === rememberedBatch.folderUri;
+      if (wasActive) setActiveFolderUri(''); setRememberedBatch(null);
+      if (wasActive || !photos.length) setRescanRequired(new Set());
+      if (wasActive) { setPhotos([]); setOrphanRaws([]); setOccupiedNames([]); setFolder(''); setMoves({}); setConfirmedLocal(false); setConfirmedZone(false); }
+      setNotice('Saved folder forgotten. The files were not changed.');
+    } catch { setError('Could not forget the saved folder or its permission.'); }
+    finally { setScanning(false); }
+  }
+  async function checkHistory() {
+    if (historyController.current) return;
+    const controller = new AbortController(); historyController.current = controller; setCheckingHistory(true); setNotice('Checking local edit history…');
+    let index;
+    try {
+      index = Capacitor.isNativePlatform() ? nativeHistoryIndex(PhotoBrowser) : await openHistoryIndex();
+      const total = await index.count();
+      if (controller.signal.aborted) return;
+      if (!total) { setNotice('No local edit history is stored. Prior edits remain unknown.'); return; }
+      const eligible = photos.filter(photo => photo.provenance === 'not found' && photo.metadataStatus !== 'unreadable');
+      for (const [position, photo] of eligible.entries()) {
+        if (controller.signal.aborted) break;
+        setHistoryProgress({ current: position + 1, total: eligible.length });
+        const result = await lookupHistory({ provenance: 'absent', count: async () => total, signal: controller.signal, fingerprint: async signal => {
+          const cancel = () => { PhotoBrowser.cancelFingerprint().catch(() => {}); };
+          signal.addEventListener('abort', cancel, { once: true });
+          try { if (signal.aborted) throw new Error('Cancelled'); const task = PhotoBrowser.fingerprint({ uri: photo.uri }); if (signal.aborted) cancel(); return await task; }
+          finally { signal.removeEventListener('abort', cancel); }
+        }, find: index.find });
+        if (!controller.signal.aborted) setHistory(old => ({ ...old, [photo.uri]: result }));
+      }
+      if (!controller.signal.aborted) setNotice('Local history check finished. A match requires review; no match does not prove a photo is untouched.');
+    } catch { if (!controller.signal.aborted) setError('Local edit history is unavailable.'); }
+    finally { index?.close(); if (historyController.current === controller) { historyController.current = null; setCheckingHistory(false); setHistoryProgress(null); if (controller.signal.aborted) setNotice('History check cancelled. Unchecked photos remain uncertain.'); } }
+  }
+  const sessionLabel = (session, index) => {
+    const name = session.site || `Session ${session.number ?? index + 1}`;
+    const wall = matchingSessionWallTime(session.start, deviceZone);
+    return wall ? `${name} · ${wall.slice(0, 16).replace('T', ' ')}` : name;
+  };
+  const windows = useMemo(() => sessions.flatMap(s => {
+    const wall = matchingSessionWallTime(s.start, deviceZone);
+    if (!wall) return [];
+    try { const startNs = wallTimeNanoseconds(wall), durationNs = (Number.isFinite(s.durationSeconds) ? s.durationSeconds : 0) * 1_000_000_000; return Number.isSafeInteger(durationNs) && durationNs >= 0 ? [{ id: sessionKey(s), wall, startNs, endNs: startNs + BigInt(durationNs) }] : []; }
+    catch { return []; }
+  }), [sessions, deviceZone]);
+  const sessionLookup = useMemo(() => {
+    const result = new Map();
+    sessions.forEach((session, index) => { const key = sessionKey(session); if (!result.has(key)) result.set(key, { session, index }); });
+    return result;
+  }, [sessions]);
+  const photoLookup = useMemo(() => {
+    const result = new Map();
+    photos.forEach(photo => { if (!result.has(photo.uri)) result.set(photo.uri, photo); });
+    return result;
+  }, [photos]);
+  const photoFacts = useMemo(() => new Map(photos.map(photo => {
+    const confirmed = baselineForPhoto(photo, baselines[photo.uri]);
+    const exif = exifWallTime(photo.captureTime, photo.subseconds);
+    const digitized = exifWallTime(photo.digitizedTime, photo.digitizedSubseconds);
+    const embedded = embeddedBaselineForPhoto(photo);
+    const baseline = confirmed || embedded || exif || digitized || filenameTimeEstimate(photo.name);
+    const baselineSource = confirmed ? 'user-confirmed for review' : embedded ? 'embedded original time, review required' : exif ? 'EXIF capture time, history unchecked' : digitized ? 'EXIF digitization time, review required' : baseline ? 'filename timestamp estimate, device timezone' : 'unavailable';
+    return [photo, { baseline, baselineSource }];
+  })), [photos, baselines, deviceZone]);
+  function anchorBaselineForPhoto(photo) {
+    if (!photo || photo.metadataStatus === 'unreadable' || rescanRequired.has(photo.uri)) return null;
+    return photoFacts.get(photo).baseline;
+  }
+  const pairedPhoto = photoLookup.get(datePairing?.photoUri);
+  const pairedSession = sessionLookup.get(datePairing?.sessionId)?.session;
+  const photoDate = pairedPhoto && !rescanRequired.has(pairedPhoto.uri) ? photoFacts.get(pairedPhoto).baseline?.slice(0, 10) : null;
+  const diveDate = matchingSessionWallTime(pairedSession?.start, deviceZone)?.slice(0, 10);
+  // An explicit pair is trusted only when both saved dates still match the
+  // selected records. Missing evidence is incomplete, not an automatic match.
+  const pairedPhotoDate = datePairing?.photoDate && datePairing.photoDate === photoDate ? photoDate : null;
+  const pairedDiveDate = datePairing?.diveDate && datePairing.diveDate === diveDate ? diveDate : null;
+  const alignedDays = useMemo(() => datePairing
+    ? dayShiftForDates(pairedPhotoDate, pairedDiveDate)
+    : relativeDayShift(photos.map(photo => photoFacts.get(photo).baseline), windows.map(item => item.wall)),
+  [datePairing, pairedPhotoDate, pairedDiveDate, photos, photoFacts, windows]);
+  const pairingIncomplete = datePairing !== null && alignedDays === null;
+  const staleAnchorClock = anchorClock !== null && (anchorClock.dayShift !== alignedDays ||
+    anchorBaselineForPhoto(photoLookup.get(anchorClock.photoUri)) !== anchorClock.baseline);
+  const clockOffset = staleAnchorClock ? '0' : offset;
+  const seconds = Number(clockOffset);
+  const usableOffset = clockOffset.trim() !== '' && Number.isSafeInteger(seconds);
+  useEffect(() => {
+    if (!staleAnchorClock) return;
+    setAnchorClock(null);
+    setOffset('0');
+    setNotice('The date shift or anchor photo changed or became unavailable. The anchor clock estimate was cleared.');
+  }, [staleAnchorClock]);
+  useEffect(() => { setSnapshot(null); setRechecks({}); setStorageHints(null); }, [photos, sessions, offset, datePairing, alignedDays, staleAnchorClock, confirmedLocal, siteZone, confirmedZone, zoneSuggestions, zoneConfirmations, moves, gpsMode, renameEnabled, occupiedNames, history, baselines, zoneResults, zoneChoices, mtimeEnabled, matchingMode, batchGap]);
+  useEffect(() => { zoneGeneration.current++; setZoneResults({}); setZoneChoices({}); setResolvingZones(false); }, [photos, sessions, offset, datePairing, alignedDays, staleAnchorClock, siteZone, confirmedZone, zoneSuggestions, zoneConfirmations, moves, history, baselines, matchingMode, batchGap]);
+  useEffect(() => { setZoneConfirmations({}); setConfirmedZone(false); }, [photos, offset, datePairing, alignedDays, staleAnchorClock, history, baselines]);
+  const zoneBatchRevision = useMemo(() => crypto.randomUUID(), [photos, offset, datePairing, alignedDays, staleAnchorClock, history, baselines]);
+  const batchZoneConfirmed = confirmedZone && confirmedZoneRevision === zoneBatchRevision;
+  const zoneForSession = session => session ? effectiveSessionZone(session, zoneSuggestions[sessionKey(session)], zoneConfirmations[sessionKey(session)], { zone: siteZone, confirmed: batchZoneConfirmed, revision: zoneBatchRevision }) : { zone: '', confirmed: false, source: 'none' };
+  const hasConfirmedPhotoZone = sessions.some(session => zoneForSession(session).confirmed);
+  function updateDatePairing(pairing) {
+    // Drop in-flight results before the effects clear the previous review.
+    zoneGeneration.current++;
+    draftGeneration.current++;
+    snapshotRef.current = null;
+    setSnapshot(null);
+    setBatchSelection([]);
+    setBatchReview(null);
+    setConfirmedLocal(false);
+    setDatePairing(pairing);
+    if (anchorClock) {
+      setAnchorClock(null);
+      setOffset('0');
+      setNotice('Date pairing changed. The anchor clock estimate was cleared.');
+    }
+  }
+  const gapValue = batchGap.trim() === '' ? null : Number(batchGap);
+  const gapValid = gapValue === null || Number.isFinite(gapValue) && gapValue >= 1 && gapValue <= 1440;
+  const sequence = useMemo(() => !pairingIncomplete && matchingMode === 'sequence' && gapValid && usableOffset
+    ? suggestSequenceAssignments(photos.map(photo => ({ id: photo.uri, wall: alignWallTime(photoFacts.get(photo).baseline, alignedDays ?? 0, seconds) })), windows, gapValue)
+    : { results: new Map(), thresholds: new Map() }, [photos, photoFacts, alignedDays, pairingIncomplete, seconds, usableOffset, windows, matchingMode, gapValid, gapValue]);
+  const photoViews = useMemo(() => new Map(photos.map(photo => {
+    const { baseline, baselineSource } = photoFacts.get(photo);
+    const corrected = !pairingIncomplete && baseline && usableOffset ? alignWallTime(baseline, alignedDays ?? 0, seconds) : null;
+    const suggestion = corrected ? matchingMode === 'sequence' ? sequence.results.get(photo.uri) || { status: 'unassigned' } : suggestRelativeAssignment(corrected, windows) : { status: 'unassigned' };
+    const requested = Object.prototype.hasOwnProperty.call(moves, photo.uri) ? moves[photo.uri] : (suggestion.status === 'suggested' ? suggestion.sessionId : '');
+    const chosen = !pairingIncomplete && sessionLookup.has(requested) ? requested : '';
+    return [photo, { baseline, corrected, suggestion, chosen, baselineSource }];
+  })), [photos, photoFacts, usableOffset, alignedDays, pairingIncomplete, seconds, matchingMode, sequence, windows, moves, sessionLookup]);
+  const photoView = photo => photoViews.get(photo);
+  function saveBaseline(photo) {
+    const draft = baselineDrafts[photo.uri] || {};
+    try {
+      const baseline = confirmBaseline(photo, draft.wallTime || '', draft.acknowledged === true);
+      setBaselines(old => ({ ...old, [photo.uri]: baseline }));
+      setConfirmedZone(false);
+      setBaselineErrors(old => ({ ...old, [photo.uri]: '' }));
+    } catch (e) { setBaselineErrors(old => ({ ...old, [photo.uri]: e.message || 'Invalid baseline' })); }
+  }
+  const anchorPhoto = photoLookup.get(anchorUri);
+  const anchorBaseline = anchorBaselineForPhoto(anchorPhoto);
+  let anchorEstimate = null;
+  if (!pairingIncomplete && anchorBaseline && anchorActual) {
+    try {
+      const actual = anchorActual.trim().replace(' ', 'T');
+      const alignedAnchor = alignWallTime(anchorBaseline, alignedDays ?? 0, 0);
+      anchorEstimate = estimateCameraError(alignedAnchor, actual);
+    } catch {}
+  }
+  const grouped = useMemo(() => {
+    const result = new Map(sessions.map(session => [sessionKey(session), []]));
+    result.set('', []);
+    const ordered = [...photos].sort((a, b) => (photoFacts.get(a).baseline || '9999').localeCompare(photoFacts.get(b).baseline || '9999') || a.name.localeCompare(b.name));
+    for (const photo of ordered) {
+      const view = photoViews.get(photo);
+      result.get(view.chosen).push({ photo, view });
+    }
+    return result;
+  }, [sessions, photos, photoFacts, photoViews]);
+  const groups = [...sessions.map((session, index) => ({ key: sessionKey(session), label: sessionLabel(session, index) })), { key: '', label: 'Unassigned' }];
+  const selectedPhoto = photoLookup.get(selectedPhotoUri);
+  const selectedView = selectedPhoto ? photoView(selectedPhoto) : null;
+  const noActivePhotos = !photos.length && !activeFolderUri && !activePhotoUris.length;
+  const canRescanFolder = Boolean(rememberedBatch?.folderUri && (activeFolderUri === rememberedBatch.folderUri || noActivePhotos));
+  const rememberedPhotoUris = useMemo(() => new Set(Array.isArray(rememberedBatch?.photoUris) ? rememberedBatch.photoUris : []), [rememberedBatch?.photoUris]);
+  const canRescanPhotos = Boolean(Array.isArray(rememberedBatch?.photoUris) && rememberedBatch.photoUris.length && (noActivePhotos || activePhotoUris.length === rememberedBatch.photoUris.length && activePhotoUris.every(uri => rememberedPhotoUris.has(uri))));
+  const filteredReviewFiles = useMemo(() => snapshot ? filterReviewFiles(snapshot.files, reviewFilter) : [], [snapshot, reviewFilter]);
+  const draftOutcomeFiles = useMemo(() => snapshot ? snapshot.files.filter(file => draftOutcomes[file.source.uri]) : [], [snapshot, draftOutcomes]);
+  const currentReviewPage = Math.min(reviewPage, Math.max(0, Math.ceil(filteredReviewFiles.length / REVIEW_PAGE_SIZE) - 1));
+  const visibleReviewFiles = filteredReviewFiles.slice(currentReviewPage * REVIEW_PAGE_SIZE, (currentReviewPage + 1) * REVIEW_PAGE_SIZE);
+  useEffect(() => { setReviewPage(0); }, [snapshot, reviewFilter]);
+  function review() {
+    if (pairingIncomplete) { setError('Choose a photo and dive with available dates before reviewing changes.'); return; }
+    if (pendingSourceMutation.current && !pendingSourceMutation.current.settled) { setError('An edit or restore may still be finishing. Check saved batches and write records before reviewing again.'); return; }
+    if (rescanRequired.size) { setError('Some photos require a fresh scan before another review.'); return; }
+    setRechecks({}); setStorageHints(null);
+    const items = photos.map(photo => {
+      const view = photoView(photo);
+      const entry = view.chosen === '' ? null : sessionLookup.get(view.chosen);
+      const session = entry?.session || null, zone = zoneForSession(session);
+      return { photo, session, corrected: view.corrected, baseline: baselineForPhoto(photo, baselines[photo.uri]), assignment: session ? sessionLabel(session, entry.index) : null, zoneResolution: zoneResults[photo.uri]?.zone === zone.zone ? zoneResults[photo.uri] : null, siteZone: zone.zone, zoneConfirmed: zone.confirmed, chosenInstant: zoneChoices[photo.uri] };
+    });
+    const estimates = renameEnabled ? estimateRenames(items, occupiedNames) : {};
+    setSnapshot(createReviewSnapshot(items.map(item => ({ ...item, renameEstimate: estimates[item.photo.uri] })), gpsMode, { zoneConfirmed: batchZoneConfirmed, mtimeEnabled, renameEnabled }));
+  }
+  async function checkStorage() {
+    const requested = snapshot;
+    if (!requested) return;
+    if (!Capacitor.isNativePlatform()) { setError('Storage estimates are available in the Android app.'); return; }
+    try {
+      const hints = await PhotoBrowser.storageHints();
+      if (snapshotRef.current === requested) setStorageHints(hints);
+    } catch { if (snapshotRef.current === requested) setError('Could not check storage availability.'); }
+  }
+  function requireRescan(uris, notice) {
+    if (!uris.size) return;
+    setRescanRequired(old => new Set([...old, ...uris]));
+    setBaselines(old => Object.keys(old).some(uri => uris.has(uri)) ? Object.fromEntries(Object.entries(old).filter(([uri]) => !uris.has(uri))) : old);
+    setConfirmedZone(false);
+    if (notice) setNotice(notice);
+  }
+  function invalidateOwnSourcePreview(marker) {
+    const present = new Set(currentPhotos.current.map(photo => photo.uri));
+    const affected = new Set(sourceMutationUris(marker, currentPhotos.current).filter(uri => present.has(uri)));
+    if (!affected.size) return;
+    requireRescan(affected, 'An edit or restore was attempted. Rescan affected photos before creating another preview. Saved results and write records remain available.');
+    snapshotRef.current = null; setSnapshot(null);
+    originalGeneration.current++; setOriginalChecks({}); setOriginalComparisons({}); setRechecks({});
+    historyController.current?.abort(); setHistory({});
+    setBaselines({}); setBaselineDrafts({}); setBaselineErrors({});
+    setConfirmedZone(false); setConfirmedZoneRevision(null); setZoneConfirmations({});
+    zoneGeneration.current++; setZoneResults({}); setZoneChoices({}); setResolvingZones(false);
+  }
+  async function mutateReviewedSources(kind, items, mutate) {
+    ownSourceMutation.current = true;
+    let mutationId;
+    try {
+      checkSourceMutationCanStart(localStorage);
+      try {
+        ({ mutationId } = await PhotoBrowser.reserveSourceMutation());
+        if (typeof mutationId !== 'string' || !mutationId) throw new Error('Could not reserve an edit or restore.');
+      } catch (failure) {
+        const error = new Error(failure?.message || 'Could not start an edit or restore.');
+        error.sourceMutationNotStarted = true;
+        throw error;
+      }
+      const current = currentPhotos.current, saved = rememberedBatch?.sources || [];
+      const marker = createSourceMutation(kind, items, draftItems, current, mutationId, saved);
+      return await withSourceMutation(localStorage, marker, value => {
+        pendingSourceMutation.current = value;
+        invalidateOwnSourcePreview(value);
+      }, () => mutate(mutationId), [...current, ...saved]);
+    } catch (failure) {
+      // This releases an unclaimed reservation after a failed preflight.
+      // A claimed request remains visible as active until its worker exits.
+      if (mutationId) PhotoBrowser.batchWriteStatus({ abandonMutationId: mutationId }).catch(() => {});
+      throw failure;
+    } finally {
+      // If persisting a lock or settling the marker failed, retain pending
+      // evidence and block another preview while saved recovery stays usable.
+      try { pendingSourceMutation.current = readSourceMutation(localStorage); }
+      catch { pendingSourceMutation.current = { invalid: true, fallback: true, uris: [] }; }
+    }
+  }
+  async function checkOriginals(mode = 'initial') {
+    const requested = snapshot;
+    if (!requested || originalInFlight.current || rescanRequired.size) return;
+    if (!Capacitor.isNativePlatform()) { setError('Original photo access checks are available in the Android app.'); return; }
+    const prior = mode === 'compare' ? originalChecks : null;
+    const sources = mode === 'compare' ? requested.files.filter(file => prior[file.source.uri]?.state === 'original bytes fingerprinted' && /^[a-f0-9]{64}$/.test(prior[file.source.uri]?.sha256 || '')).map(file => file.source) : requested.files.map(file => file.source);
+    if (!sources.length) return;
+    originalInFlight.current = true; originalMode.current = mode;
+    originalCancel.current = false; setCheckingOriginal(true); setCancellingOriginal(false); setOriginalProgress(null); setOriginalComparisons({}); if (mode === 'initial') setOriginalChecks({}); setError('');
+    try {
+      if (mode === 'initial') await PhotoBrowser.requestOriginalAccess();
+      if (snapshotRef.current !== requested || originalCancel.current) return;
+      const generation = originalGeneration.current;
+      originalRunning.current = true;
+      const result = await PhotoBrowser.checkOriginalAccess({ sources });
+      if (snapshotRef.current !== requested || generation !== originalGeneration.current || originalCancel.current) return;
+      if (mode === 'compare') {
+        const comparisons = compareOriginalFingerprints(prior, result.results);
+        setOriginalComparisons(comparisons);
+        const changed = new Set(Object.keys(comparisons).filter(uri => comparisons[uri] !== 'matched'));
+        requireRescan(changed, 'Some photos changed or could not be compared. Rescan and review those photos before relying on the preview.');
+      } else {
+        const checks = normalizeOriginalAccess(sources, result?.results);
+        setOriginalChecks(checks);
+        const changed = new Set(Object.keys(checks).filter(uri => ['source changed', 'source unknown'].includes(checks[uri].state)));
+        requireRescan(changed, 'Some sources changed or their details could not be checked. Rescan and review those photos before relying on the preview.');
+      }
+    } catch (e) {
+      if (snapshotRef.current === requested && !originalCancel.current && !String(e.message).includes('cancelled')) {
+        if (mode === 'compare') {
+          const comparisons = compareOriginalFingerprints(prior, []);
+          setOriginalComparisons(comparisons);
+          requireRescan(new Set(Object.keys(comparisons)), 'Some photos could not be compared. Rescan and review them before relying on the preview.');
+        }
+        setError(e.message || 'Could not check original photo access.');
+      }
+    }
+    finally { originalInFlight.current = false; originalMode.current = null; originalRunning.current = false; setCheckingOriginal(false); setCancellingOriginal(false); setOriginalProgress(null); }
+  }
+  function cancelOriginals() {
+    originalCancel.current = true; originalGeneration.current++; setOriginalComparisons({}); if (originalMode.current !== 'compare') setOriginalChecks({}); setCancellingOriginal(true);
+    if (originalMode.current === 'compare') setNotice('Fingerprint recheck cancelled. Earlier fingerprints do not confirm the current files.');
+    PhotoBrowser.cancelOriginalAccess().catch(() => {});
+  }
+  async function loadDrafts() {
+    const result = await PhotoBrowser.listDraftReviews().catch(() => null);
+    setDraftInventory(previous => draftInventorySnapshot(result, previous.items));
+    if (!Array.isArray(result?.items)) throw new Error('Could not refresh private drafts.');
+    setBatchSelection([]); setBatchReview(null);
+  }
+  async function refreshSavedDrafts() {
+    if (batchWritingRef.current || !Capacitor.isNativePlatform()) return;
+    await runDraftOperation(draftRunning, setDraftWorking, async () => {
+      try { await loadDrafts(); }
+      catch { setDraftMessage('Could not refresh private drafts.'); }
+    });
+  }
+  async function loadBatchHistory() {
+    if (draftOperationBusy() || !Capacitor.isNativePlatform()) return;
+    draftRunning.current = true; setDraftWorking(true); setDraftMessage('');
+    try {
+      const result = await PhotoBrowser.listBatchHistory();
+      setBatchHistory(result.batches || []);
+    } catch (e) { setBatchHistory(null); setDraftMessage(e.message || 'Could not check saved batches.'); }
+    finally { draftRunning.current = false; setDraftWorking(false); }
+  }
+  async function exportSavedBatch(batch) {
+    if (!batch?.available || draftOperationBusy() || !Capacitor.isNativePlatform()) return;
+    draftRunning.current = true; setDraftWorking(true); setDraftMessage('');
+    try {
+      const result = await PhotoBrowser.exportBatchReport({ batchId: batch.batchId });
+      setDraftMessage(result.cancelled ? 'Report saving cancelled.' : result.verified ? 'Batch report saved and checked.' : 'Batch report was written, but the selected provider did not confirm its contents.');
+    } catch (e) { setDraftMessage(e.message || 'Could not save the batch report.'); }
+    finally { draftRunning.current = false; setDraftWorking(false); }
+  }
+  async function reviewPreparedBatch() {
+    if (draftOperationBusy() || batchSelection.length === 0 || batchSelection.length > 256 || !Capacitor.isNativePlatform()) return;
+    if (batchSelection.some(id => !draftReopened[id]?.result || !draftItems.some(item => item.reviewId === id && !item.journalEvidence))) {
+      setBatchReview(null); setDraftMessage('Check each selected draft again before reviewing the batch.'); return;
+    }
+    const generation = draftGeneration.current;
+    draftRunning.current = true; setDraftWorking(true); setDraftMessage(''); setBatchReview(null);
+    try {
+      const reviewed = await PhotoBrowser.prepareBatchReview({ reviewIds: batchSelection });
+      if (generation !== draftGeneration.current) return;
+      setBatchReview(reviewed);
+      setDraftMessage('Batch reviewed. Check the prepared changes below.');
+    } catch (e) { if (generation === draftGeneration.current) setDraftMessage(e.message || 'Could not review the selected drafts.'); }
+    finally { draftRunning.current = false; setDraftWorking(false); }
+  }
+  async function reopenBatchReview(batch) {
+    if (!writeAvailable || !canReviewSavedBatch(batch) || draftOperationBusy() || !Capacitor.isNativePlatform()) return;
+    const generation = draftGeneration.current;
+    draftRunning.current = true; setDraftWorking(true); setDraftMessage(''); setBatchReview(null); setBatchSelection([]);
+    try {
+      const reviewed = await PhotoBrowser.reopenBatchReview({ batchId: batch.batchId });
+      if (generation !== draftGeneration.current) return;
+      setBatchReview(reviewed);
+      setDraftMessage('Saved batch rechecked. Review its remaining changes below.');
+    } catch (e) { if (generation === draftGeneration.current) setDraftMessage(e.message || 'Could not reopen the saved batch.'); }
+    finally { draftRunning.current = false; setDraftWorking(false); }
+  }
+  async function applyReviewedBatch() {
+    const reviewed = batchReview;
+    if (!writeAvailable || !reviewed || draftOperationBusy() || !Capacitor.isNativePlatform()) return;
+    const warningCount = reviewed.items.reduce((total, item) => total + (item.warnings?.length || 0), 0);
+    const completedCount = reviewed.items.filter(item => item.batchState === 'COMMITTED' || item.batchState === 'NO_CHANGE').length;
+    const warningText = warningCount ? ` ${warningCount} metadata warning(s) are shown in this review.` : '';
+    const completedText = completedCount ? ` ${completedCount} photo(s) were already completed and will be checked again.` : '';
+    const message = `Apply the reviewed edits to ${reviewed.items.length} photo(s)?${warningText}${completedText} JPEG and ORF filenames will stay the same. No file modification-time correction is planned. Android may update the JPEG file modification time when saving. Photos already completed stay edited if a later photo fails. Backups stay in this app until removed or the app is uninstalled.`;
+    if (!window.confirm(message)) return;
+    ownBatchAwait.current = true; draftRunning.current = true; batchWritingRef.current = true;
+    setDraftWorking(true); setBatchWriting(true); setBatchStopping(false); setBatchProgress(0); setBatchTotal(reviewed.items.length); setBatchResult(null); setBatchHistory(null); setDraftMessage('');
+    try {
+      const result = await mutateReviewedSources('batch', reviewed.items,
+        mutationId => PhotoBrowser.applyBatchReview({ batchId: reviewed.batchId, reviewToken: reviewed.reviewToken, confirmed: true, mutationId }));
+      const checked = validateBatchResult(result, reviewed.items);
+      setBatchResult({
+        reviewed: reviewed.items, items: checked?.items || [], uncertain: !checked, preflightStop: checked?.preflightStop,
+      });
+      const messages = {
+        PREFLIGHT_STOP: 'Review the affected photo below.',
+        NEEDS_RECOVERY: 'The batch stopped. Check the affected photo’s write record and restore if needed.',
+        NEEDS_REVIEW: 'The batch stopped. Review the affected photo before trying again.',
+        CANCELLED: 'The batch was stopped. Review the results below.',
+        FINISHED: 'Batch operation finished. Review the results below.',
+      };
+      setDraftMessage(messages[checked?.kind] || 'The batch could not finish. Check write records before trying again.');
+    } catch (e) {
+      setBatchResult(e.sourceMutationNotStarted ? null : { reviewed: reviewed.items, items: [], uncertain: true });
+      setDraftMessage(e.message || 'The batch could not finish. Check write records before trying again.');
+    } finally {
+      ownBatchAwait.current = false; batchWritingRef.current = false;
+      try { await loadDrafts(); } catch { setDraftMessage('Could not refresh saved drafts. Check write records before trying again.'); }
+      draftRunning.current = false; setDraftWorking(false); setBatchWriting(false); setBatchStopping(false);
+      ownSourceMutation.current = false;
+    }
+  }
+  function stopBatchWrite() {
+    if (!batchWritingRef.current || batchStopping) return;
+    setBatchStopping(true);
+    PhotoBrowser.stopBatchWrite().catch(() => { setBatchStopping(false); setDraftMessage('Could not request stop. Return to the app and try again.'); });
+  }
+  async function prepareDrafts() {
+    const requested = snapshot;
+    if (!requested || pairingIncomplete || staleAnchorClock || pendingSourceMutation.current && !pendingSourceMutation.current.settled || draftOperationBusy() || !Capacitor.isNativePlatform() || rescanRequired.size) return;
+    const files = requested.files.filter(file => file.status !== 'unassigned');
+    if (!files.length) { setDraftMessage('Assign at least one photo first.'); return; }
+    const generation = draftGeneration.current;
+    draftCancel.current = false; draftRunning.current = true;
+    setDraftWorking(true); setDraftOutcomes({}); setDraftMessage('');
+    try {
+      for (const [index, file] of files.entries()) {
+        if (draftCancel.current || generation !== draftGeneration.current || snapshotRef.current !== requested) break;
+        setDraftProgress({ current: index + 1, total: files.length });
+        try {
+          const request = draftRequest(file, originalChecks[file.source.uri], history[file.source.uri]);
+          const result = await PhotoBrowser.prepareDraftReview(request);
+          if (draftCancel.current || generation !== draftGeneration.current || snapshotRef.current !== requested) break;
+          setDraftOutcomes(old => ({ ...old, [file.source.uri]: { result } }));
+        } catch (e) {
+          if (draftCancel.current || generation !== draftGeneration.current || snapshotRef.current !== requested) break;
+          setDraftOutcomes(old => ({ ...old, [file.source.uri]: { error: e.message || 'Photo needs review' } }));
+        }
+      }
+      if (draftCancel.current) setDraftMessage('Draft preparation stopped. Completed or partial copies are listed below.');
+      else if (generation === draftGeneration.current) setDraftMessage('Draft preparation finished. Review each photo below.');
+    } finally {
+      try { await loadDrafts(); } catch { setDraftMessage('Could not refresh private drafts.'); }
+      draftRunning.current = false; setDraftWorking(false); setDraftProgress(null);
+    }
+  }
+  function cancelDrafts() {
+    draftCancel.current = true;
+    PhotoBrowser.cancelDraftReview().catch(() => {});
+  }
+  async function manageDraft(item, action) {
+    if (batchWritingRef.current || !Capacitor.isNativePlatform()) return;
+    await runDraftOperation(draftRunning, setDraftWorking, async () => {
+      if (action !== 'check') setBatchSelection([]);
+      else setDraftReopened(old => { const next = { ...old }; delete next[item.reviewId]; return next; });
+      setBatchReview(null); setBatchHistory(null); setDraftMessage('');
+      try {
+        if (action === 'remove') {
+          await PhotoBrowser.discardDraftReview({ reviewId: item.reviewId, uri: item.uri });
+          setDraftReopened(old => { const next = { ...old }; delete next[item.reviewId]; return next; });
+          await loadDrafts();
+        } else if (action === 'inspect-recovery') {
+          const recovery = await PhotoBrowser.inspectWriteRecovery({ reviewId: item.reviewId, uri: item.uri });
+          setDraftReopened(old => ({ ...old, [item.reviewId]: { recovery } }));
+        } else {
+          const result = await PhotoBrowser.reopenDraftReview({ reviewId: item.reviewId, uri: item.uri });
+          setDraftReopened(old => ({ ...old, [item.reviewId]: { result } }));
+        }
+      } catch (e) {
+        if (action === 'remove') setDraftMessage(e.message || 'Could not remove draft.');
+        else {
+          if (action === 'check') setBatchSelection(old => old.filter(id => id !== item.reviewId));
+          setDraftReopened(old => ({ ...old, [item.reviewId]: { error: e.message || 'Could not check draft.' } }));
+        }
+      }
+    });
+  }
+  async function refreshWriteGallery(item, recovery) {
+    if (draftOperationBusy() || !recovery || !Capacitor.isNativePlatform()) return;
+    draftRunning.current = true; setDraftWorking(true); setDraftMessage('');
+    try {
+      const result = await PhotoBrowser.refreshWriteGallery({ reviewId: item.reviewId, uri: item.uri, state: recovery.state });
+      setDraftMessage(result.gallery === 'SCANNED' ? 'Gallery scan completed.' : 'Gallery refresh could not be confirmed; it may still show old details.');
+    } catch (e) { setDraftMessage(e.message || 'Could not refresh the gallery. Check the write record again.'); }
+    finally { draftRunning.current = false; setDraftWorking(false); }
+  }
+  async function finishRecovery(item, recovery, action) {
+    if (draftOperationBusy() || !recovery || !Capacitor.isNativePlatform()) return;
+    const message = action === 'restore'
+      ? `Restore the saved original for ${item.name || 'this photo'}? This replaces the photo's current contents, including any later changes. The file's modified date may change. The backup will be kept.`
+      : action === 'cleanup'
+        ? `Remove the saved backup and working copies for ${item.name || 'this photo'}? The app will first check the original photo. You will no longer be able to restore from this backup; a small record will remain.`
+        : action === 'cleanup-committed'
+          ? `Remove the original backup and working copies for ${item.name || 'this photo'}? The app will first check that the edited photo matches the verified result. You will no longer be able to restore the original from this backup; a small record will remain.`
+          : `Close the unfinished write for ${item.name || 'this photo'}? The app will first check that the photo still matches the original backup.`;
+    if (!window.confirm(message)) return;
+    setBatchSelection([]); setBatchReview(null); setBatchHistory(null);
+    draftRunning.current = true; setDraftWorking(true); setDraftMessage('');
+    try {
+      const finish = mutationId => PhotoBrowser.finishWriteRecovery({ reviewId: item.reviewId, uri: item.uri, action, confirmed: true, ...recovery, mutationId });
+      const result = action === 'restore' ? await mutateReviewedSources('restore', [item], finish) : await finish();
+      setDraftReopened(old => { const next = { ...old }; delete next[item.reviewId]; return next; });
+      setDraftMessage(action === 'restore' ? `Original photo restored and checked. The backup is retained. ${result.gallery === 'SCANNED' ? 'Gallery scan completed.' : 'Gallery refresh could not be confirmed; it may still show old details.'}` : action === 'cleanup' || action === 'cleanup-committed' ? 'Private backup and working copies removed. A small record is retained.' : 'Unstarted write closed. The backup is retained.');
+      await loadDrafts();
+    } catch (e) {
+      setDraftReopened(old => ({ ...old, [item.reviewId]: { error: e.message || 'Recovery could not finish. Check the photo again.' } }));
+    } finally { draftRunning.current = false; ownSourceMutation.current = false; setDraftWorking(false); }
+  }
+  async function resolvePhotoZones() {
+    if (pairingIncomplete) return;
+    if (!hasConfirmedPhotoZone) { setError('Confirm a batch or session timezone before resolving photo times.'); return; }
+    const generation = ++zoneGeneration.current;
+    setResolvingZones(true); setError(''); setZoneResults({}); setZoneChoices({});
+    const next = {};
+    for (const photo of photos) {
+      if (generation !== zoneGeneration.current) return;
+      const view = photoView(photo), session = sessionLookup.get(view.chosen)?.session;
+      const zone = zoneForSession(session), wallTime = view.corrected;
+      if (!wallTime || !zone.confirmed) { next[photo.uri] = { status: 'unavailable', candidates: [], zone: zone.zone }; continue; }
+      try { next[photo.uri] = { ...await PhotoBrowser.resolveWallTime({ wallTime, zone: zone.zone, confirmed: true }), zone: zone.zone }; }
+      catch { next[photo.uri] = { status: 'invalid', candidates: [], zone: zone.zone }; }
+    }
+    if (generation === zoneGeneration.current) { setZoneResults(next); setResolvingZones(false); }
+  }
+  async function recheck() {
+    const requested = snapshot;
+    if (!requested) return;
+    try {
+      const result = await PhotoBrowser.recheck({ sources: requested.files.map(file => file.source) });
+      if (snapshotRef.current === requested) {
+        const states = normalizeSourceRechecks(requested.files, result.results);
+        setRechecks(states);
+        const changed = new Set(Object.keys(states).filter(uri => states[uri] !== 'no metadata change observed'));
+        if (changed.size) {
+          requireRescan(changed, 'Some sources changed or could not be checked. Their previous fingerprints were cleared; rescan before review.');
+          originalGeneration.current++;
+          setOriginalChecks(old => Object.fromEntries(Object.entries(old).filter(([uri]) => !changed.has(uri))));
+          setOriginalComparisons(old => Object.fromEntries(Object.entries(old).filter(([uri]) => !changed.has(uri))));
+          if (originalRunning.current) { setCancellingOriginal(true); PhotoBrowser.cancelOriginalAccess().catch(() => {}); }
+        }
+      }
+    } catch (e) {
+      if (snapshotRef.current === requested) {
+        requireRescan(new Set(requested.files.map(file => file.source.uri)));
+        originalGeneration.current++; setOriginalChecks({}); setOriginalComparisons({});
+        setRechecks(normalizeSourceRechecks(requested.files, []));
+        if (originalRunning.current) { setCancellingOriginal(true); PhotoBrowser.cancelOriginalAccess().catch(() => {}); }
+        setError('Could not recheck sources; previous fingerprints were cleared. Rescan before review.');
+      }
+    }
+  }
+  return <main>
+    <header><div className="eyebrow">OFFLINE · {writeAvailable ? 'EXIF EDITOR' : 'EARLY PREVIEW'}</div><h1>Photo Metadata Editor</h1><p>{Capacitor.isNativePlatform() ? 'Bring your dive sessions and photos together, then review every change before editing.' : 'Preview dive sessions here. Photo selection and editing are available in the Android app.'}</p></header>
+    {rescanRequired.size > 0 && <section className="panel" role="alert"><strong>Rescan required</strong><p>{rescanRequired.size} photo(s) changed or could not be verified. Rescan before creating another review; affected photos will remain unassigned for review.</p>{canRescanFolder && <button onClick={resumeFolder} disabled={scanning || updatingAccess}>Rescan current folder</button>}{canRescanPhotos && <button onClick={resumePhotos} disabled={scanning || updatingAccess}>Rescan selected photos</button>}{!canRescanFolder && !canRescanPhotos && <p>Select the photos or folder again to rescan.</p>}</section>}
+    <section className="panel"><div className="section-head"><div><h2>Sessions</h2><p>Import DiveFrame data or add a session by hand.</p></div><span className="count">{sessions.length}</span></div>
+      <div className="actions">{Capacitor.isNativePlatform() ? <button className="primary" disabled={!!pendingImport || !!nativeImport} onClick={selectSessionJson}>Import session data</button> : <label className="button primary">Import session data<input type="file" accept="application/json,.json" disabled={!!pendingImport} onChange={importFile}/></label>}<button onClick={() => manual ? setManual(false) : beginSessionEdit()}>{manual ? 'Cancel' : 'Add session manually'}</button></div>
+      {nativeImport && !pendingImport?.nativeId && <p role="status">Session import pending. <button onClick={() => { if (!importSettling.current) { setNotice('Import cancelled.'); finishNativeImport(nativeImport.id); } }}>Cancel pending import</button></p>}
+      {pendingImport && <div className="import-choice" role="region" aria-labelledby="import-choice-title"><strong id="import-choice-title">{sessions.length ? 'Replace existing sessions?' : 'Import sessions?'}</strong>{sessions.length > 0 && <p>Replace removes the current sessions, their local edits and manual photo assignments. Append keeps them and checks for duplicate dives.</p>}<div className="actions"><button className="primary" onClick={() => finishImportChoice('replace')}>{sessions.length ? 'Replace sessions' : 'Import sessions'}</button>{sessions.length > 0 && <button onClick={() => finishImportChoice('append')}>Append sessions</button>}<button onClick={() => finishImportChoice('cancel')}>Cancel</button></div></div>}
+      {error && <p className="error" role="alert">{error}</p>}
+      {notice && <p role="status">{notice}</p>}
+      {duplicateReviews.length > 0 && <div className="duplicate-reviews"><h3>Duplicate records</h3><p>Existing sessions are kept unless you choose to replace them.</p>{duplicateReviews.map(diff => <details key={diff.currentKey}><summary>{diff.incoming.site || 'Session'} · {diff.changes.length} difference(s){diff.locallyEdited ? ' · local edits' : ''}</summary>{diff.changes.length === 0 ? <p>No displayed field differences.</p> : <ul>{diff.changes.map(change => <li key={change.field}><strong>{change.field}</strong><br/>Current: {JSON.stringify(change.current)}<br/>Imported: {JSON.stringify(change.incoming)}</li>)}</ul>}<button onClick={() => replaceImported(diff)}>Replace with imported record</button></details>)}</div>}
+      {manual && <form id="session-editor" onSubmit={saveSession} className="form"><label>Site or session name<input required value={name} onChange={e => setName(e.target.value)} maxLength="200"/></label><label>Local start time (optional)<input type="datetime-local" value={start} onChange={e => setStart(e.target.value)}/></label><label>Duration in minutes (optional)<input type="number" min="0" step="any" value={duration} onChange={e => setDuration(e.target.value)}/></label><label>Latitude (optional)<input type="number" step="any" value={latitude} onChange={e => setLatitude(e.target.value)}/></label><label>Longitude (optional)<input type="number" step="any" value={longitude} onChange={e => setLongitude(e.target.value)}/></label><label>Description (optional)<textarea value={description} onChange={e => setDescription(e.target.value)} maxLength="10000"/></label><button className="primary" type="submit">{editingKey ? 'Save local changes' : 'Add session'}</button></form>}
+      {sessions.length === 0 ? <div className="empty"><strong>No sessions yet</strong><span>Your imported data stays on this device.</span></div> : <ul className="sessions">{sessions.map((s, i) => <li key={`${s.origin.sourceId ?? 'manual'}-${s.origin.recordId}-${i}`}><div><strong>{s.site || `Session ${s.number ?? i + 1}`}</strong><span>{s.start.localWallTime || s.start.instantUTC || 'Start time unknown'}</span>{s.gpsWarning && !s.gps && <span>{s.gpsWarning}</span>}</div><span className="badge">{s.start.basis === 'local_unverified' ? 'Local time needs confirmation' : s.start.basis === 'unknown' ? 'Time needs review' : s.start.basis.replace('_', ' ')}</span><details className="session-zone"><summary>Session timezone {zoneForSession(s).source === 'session' ? zoneForSession(s).confirmed ? '· confirmed' : '· needs confirmation' : '· uses batch'}</summary><p>Enter a different IANA timezone for this session, or leave blank to use the batch setting. Confirmations must be renewed after a restart or relevant changes.</p><label>Session IANA timezone<input type="text" placeholder="Asia/Hong_Kong" value={typeof zoneSuggestions[sessionKey(s)] === 'string' ? zoneSuggestions[sessionKey(s)] : ''} onChange={e => setSessionZoneSuggestion(s, e.target.value)}/></label><label className="check"><input type="checkbox" disabled={typeof zoneSuggestions[sessionKey(s)] !== 'string' || !zoneSuggestions[sessionKey(s)].trim()} checked={zoneForSession(s).source === 'session' && zoneForSession(s).confirmed} onChange={e => setSessionZoneConfirmation(s, e.target.checked)}/> I confirm this timezone applies to this session.</label></details><button onClick={() => beginSessionEdit(s)}>Edit</button><button onClick={() => removeSession(s)}>Remove</button></li>)}</ul>}
+    </section>
+    <section className="panel"><div className="section-head"><div><h2>Photos</h2><p>Choose JPEG photos or an internal folder to scan without changing them. Android may grant editing access for future use.</p></div><span className="count">{photos.length}</span></div><div className="actions"><button onClick={choosePhotos} disabled={scanning || updatingAccess}>{scanning ? 'Scanning…' : 'Select photos'}</button><button onClick={chooseFolder} disabled={scanning || updatingAccess}>{scanning ? 'Scanning…' : 'Choose photo folder'}</button>{rememberedBatch?.folderUri && !activeFolderUri && <button onClick={resumeFolder} disabled={scanning || updatingAccess}>Resume last folder</button>}{rememberedBatch?.folderUri && <button onClick={forgetFolder} disabled={scanning || updatingAccess}>Forget saved folder</button>}{Array.isArray(rememberedBatch?.photoUris) && rememberedBatch.photoUris.length > 0 && !activeFolderUri && !activePhotoUris.length && <button onClick={resumePhotos} disabled={scanning || updatingAccess}>Resume saved photos</button>}{Array.isArray(rememberedBatch?.photoUris) && rememberedBatch.photoUris.length > 0 && <button onClick={forgetPhotos} disabled={scanning || updatingAccess}>Forget saved photos</button>}</div>{updatingAccess && <p role="status">Updating saved photo access…</p>}{error && <p className="error" role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}{folder && <p className="folder">{folder}{selectionMode === 'folder' ? ' · nonrecursive scan' : ' · companion files not checked'}</p>}{orphanRaws.length > 0 && <details className="orphan-raws"><summary>{orphanRaws.length} ORF file(s) have no matching JPEG</summary><p>These files are not included in the photo preview.</p><ul>{orphanRaws.map((name, index) => <li key={`${name}-${index}`}>{name}</li>)}</ul></details>}{photos.length > 0 && <div className="actions">{checkingHistory ? <button onClick={() => historyController.current?.abort()}>Cancel history check</button> : <button onClick={checkHistory}>Check local edit history</button>}</div>}{historyProgress && <p role="status">Checking photo {historyProgress.current} of {historyProgress.total}…</p>}
+      {photos.length > 0 && <><div className="form">
+        <label>Align photo dates<select value={datePairing ? 'paired' : 'automatic'} disabled={scanning || draftWorking} onChange={e => updateDatePairing(e.target.value === 'paired' ? { photoUri: '', sessionId: '' } : null)}>
+          <option value="automatic">Match earliest photo day to earliest dive day</option>
+          <option value="paired">Pair a photo day with a dive day</option>
+        </select></label>
+        {datePairing && <>
+          <label>Photo day<select value={pairedPhotoDate ? datePairing.photoUri : ''} disabled={scanning || draftWorking} onChange={e => updateDatePairing({ ...datePairing, photoUri: e.target.value, photoDate: e.target.selectedOptions[0]?.dataset.date || null })}>
+            <option value="">Choose a photo</option>
+            {photos.map(photo => {
+              const { baseline, baselineSource } = photoFacts.get(photo);
+              const date = baseline?.slice(0, 10);
+              return date && !rescanRequired.has(photo.uri) && <option key={photo.uri} value={photo.uri} data-date={date}>{photo.name} · {date} · {baselineSource}</option>;
+            })}
+          </select></label>
+          <label>Dive day<select value={pairedDiveDate ? datePairing.sessionId : ''} disabled={scanning || draftWorking} onChange={e => updateDatePairing({ ...datePairing, sessionId: e.target.value, diveDate: e.target.selectedOptions[0]?.dataset.date || null })}>
+            <option value="">Choose a dated dive</option>
+            {sessions.map((session, index) => {
+              const date = matchingSessionWallTime(session.start, deviceZone)?.slice(0, 10);
+              return date && <option key={sessionKey(session)} value={sessionKey(session)} data-date={date}>{sessionLabel(session, index)}</option>;
+            })}
+          </select></label>
+        </>}
+        {pairingIncomplete ? <small role="status">Choose a photo and a dive with available dates to group photos and review EXIF changes. Select a reference again if its date changed.</small>
+          : <small>{alignedDays === null ? 'A dated photo and dive are needed to suggest a date shift.' : `Date shift: ${alignedDays > 0 ? '+' : ''}${alignedDays} day(s). This shift is used for grouping and for proposed EXIF capture timestamps.`}</small>}
+        <small>Filename timestamps are estimates. UTC-only dive times use the device timezone ({deviceZone || 'unavailable'}). Review assignments before use.</small>
+        <label>Group photos<select value={matchingMode} onChange={e => setMatchingMode(e.target.value)}><option value="sequence">Photo batches in dive order · ignore exact dive time</option><option value="clock">Closest dive clock time</option></select></label>{matchingMode === 'sequence' && <><small>For each day, the first photo batch is suggested for the first dive, the next batch for the next dive. Large gaps between photos split batches; automatic gaps use the time between dives. Review the suggestions and move photos if needed.</small><label>Minimum gap between photo batches (minutes)<input type="number" min="1" max="1440" step="any" placeholder="Automatic" value={batchGap} aria-invalid={!gapValid} onChange={e => setBatchGap(e.target.value)}/></label>{!gapValid ? <small className="error">Enter a gap from 1 to 1440 minutes, or leave it blank for automatic.</small> : gapValue === null && sequence.thresholds.size > 0 ? <small>Automatic gap: {[...new Set(sequence.thresholds.values())].sort((a,b) => a-b).join(', ')} minutes across these days.</small> : null}</>}
+        <label>Camera clock error in seconds<input type="number" step="1" value={clockOffset} aria-describedby="camera-clock-help" onChange={e => { setOffset(e.target.value); setAnchorClock(null); setConfirmedZone(false); }}/></label>
+        <small id="camera-clock-help">Additional error after date alignment. Leave at 0 to keep the original time of day. A positive value moves the capture time earlier.</small>
+        <details onToggle={e => setAnchorExpanded(e.currentTarget.open)}><summary>Estimate from an anchor photo</summary><p>Choose a photo and enter its independently known actual local time. This estimates the additional clock error in whole seconds using the current date alignment. Changing the date alignment or the anchor photo's baseline clears an applied estimate.</p>{anchorExpanded && <label>Anchor photo<select value={anchorUri} onChange={e => setAnchorUri(e.target.value)}><option value="">Choose a photo</option>{photos.map(photo => <option key={photo.uri} value={photo.uri}>{photo.name}</option>)}</select></label>}{anchorPhoto && <p>Camera time used: {anchorBaseline || 'unavailable'} · {photoView(anchorPhoto).baselineSource}</p>}<label>Actual local time (YYYY-MM-DD HH:MM:SS)<input type="text" placeholder="2024-01-01 23:59:00" value={anchorActual} onChange={e => setAnchorActual(e.target.value)}/></label><p>{pairingIncomplete ? 'Complete date pairing to estimate the additional clock error.' : anchorEstimate === null ? 'Select a photo with an available camera time and enter the actual local time including seconds.' : `Estimated additional camera error: ${anchorEstimate} seconds`}</p><button type="button" disabled={anchorEstimate === null} onClick={() => { setOffset(String(anchorEstimate)); setAnchorClock({ dayShift: alignedDays, photoUri: anchorUri, baseline: anchorBaseline }); setConfirmedZone(false); }}>Use this estimate</button></details>
+        <label className="check"><input type="checkbox" checked={confirmedLocal} onChange={e => setConfirmedLocal(e.target.checked)}/> I have checked the imported local session times for this batch.</label>
+        <div className="site-zone-controls">
+          <label>Batch site IANA timezone (optional)<input placeholder="Asia/Hong_Kong" value={siteZone} onChange={e => changeSiteZone(e.target.value)}/></label>
+          <button type="button" disabled={!deviceZone} onClick={() => changeSiteZone(deviceZone)}>Use device timezone</button>
+        </div>
+        <label className="check"><input type="checkbox" checked={batchZoneConfirmed} disabled={!siteZone.trim()} onChange={e => { setConfirmedZone(e.target.checked); setConfirmedZoneRevision(e.target.checked ? zoneBatchRevision : null); }}/> I confirm this timezone applies to the selected photos and UTC sessions in this batch.</label>
+        <small>Offsets and file-time values are estimates until the photo baseline is verified.</small>
+        <button onClick={resolvePhotoZones} disabled={pairingIncomplete || !hasConfirmedPhotoZone || resolvingZones}>{resolvingZones ? 'Resolving offsets…' : 'Resolve photo offsets'}</button>
+        {resolvingZones && <button onClick={() => { zoneGeneration.current++; setResolvingZones(false); }}>Cancel offset resolution</button>}
+        <label className="check"><input type="checkbox" checked={mtimeEnabled} onChange={e => setMtimeEnabled(e.target.checked)}/> Show estimated file modification times in the preview only.</label>
+      </div>{groups.map(group => <details className="photo-group" key={group.key} open={group.key === '' || grouped.get(group.key).length > 0}>
+        <summary>{group.label} · {grouped.get(group.key).length}</summary>
+        <PhotoGrid items={grouped.get(group.key)} selected={selectedPhotoUri} label={group.label} onSelect={uri => { if (selectedPhotoUri === uri) photoDetailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' }); else setSelectedPhotoUri(uri); }}/>
+      </details>)}
+      {selectedPhoto && (() => {
+        const photo = selectedPhoto, v = selectedView;
+        const manualMove = Object.prototype.hasOwnProperty.call(moves, photo.uri);
+        const matchedWindow = windows.find(item => item.id === v.chosen);
+        const selectedSession = sessions.find(item => sessionKey(item) === v.chosen);
+        const activeZone = zoneForSession(selectedSession);
+        const activeZoneResult = activeZone.confirmed && zoneResults[photo.uri]?.zone === activeZone.zone ? zoneResults[photo.uri] : null;
+        const time = v.corrected ? wallTimeNanoseconds(v.corrected) : null;
+        const outside = matchingMode === 'clock' && manualMove && matchedWindow && time !== null && (time < matchedWindow.startNs - 900_000_000_000n || time > matchedWindow.endNs + 900_000_000_000n);
+        return <section className="photo-detail" ref={photoDetailRef} aria-label="Selected photo details" aria-live="polite">
+          <div className="photo-detail-head"><div><h3>Selected photo</h3><strong>{photo.name}</strong></div><button type="button" onClick={() => setSelectedPhotoUri('')}>Close details</button></div>
+          <div className="photo-detail-body"><Thumbnail key={photo.uri} uri={photo.uri}/><div className="photo-detail-fields">
+            <span>Current: {photo.captureTime || 'unknown'}{photo.subseconds ? `.${photo.subseconds}` : ''} · {photo.companion}</span>
+            {photo.gpsWarning && <span>{photo.gpsWarning}</span>}
+            {(photo.cameraMake || photo.cameraModel) && <span>Camera: {[photo.cameraMake, photo.cameraModel].filter(Boolean).join(' ')}</span>}
+            {photo.captureTime && photo.digitizedTime && photo.captureTime !== photo.digitizedTime && <span>EXIF digitized time differs: {photo.digitizedTime} · review required</span>}
+            <span>Clock estimate ({v.baselineSource}): {v.corrected || 'unknown'}</span>
+            {activeZoneResult?.status === 'unique' && <span>Site offset ({activeZone.zone}): {offsetLabel(activeZoneResult.candidates[0].offsetMinutes)}.</span>}
+            {activeZoneResult?.status === 'gap' && <span>This wall time does not exist in the confirmed zone. Choose a valid time before editing.</span>}
+            {activeZoneResult?.status === 'ambiguous' && <label>Repeated wall time: choose an offset <select value={zoneChoices[photo.uri] || ''} onChange={e => setZoneChoices(old => ({ ...old, [photo.uri]: e.target.value }))}><option value="">Choose an occurrence</option>{activeZoneResult.candidates.map(candidate => <option key={candidate.epochMillis} value={String(candidate.epochMillis)}>{offsetLabel(candidate.offsetMinutes)}</option>)}</select></label>}
+            {activeZoneResult?.status === 'invalid' && <span>Time or timezone could not be resolved.</span>}
+            <details className="baseline-review"><summary>Review original camera time</summary>
+              <p>The faint date is an example, not a time read from the photo. Use independent evidence to enter the original camera time. Matching file size and modification time is only a hint; this does not authorize editing.</p>
+              {photo.embeddedBaseline && <p>Embedded value to review: {photo.embeddedBaseline}{photo.embeddedSubseconds ? `.${photo.embeddedSubseconds}` : ''}</p>}
+              <label>Original time (YYYY-MM-DDTHH:MM:SS)<input type="text" placeholder="2000-01-01T00:00:00" value={baselineDrafts[photo.uri]?.wallTime || ''} onChange={e => setBaselineDrafts(old => ({ ...old, [photo.uri]: { ...old[photo.uri], wallTime: e.target.value } }))}/></label>
+              <label className="check"><input type="checkbox" checked={baselineDrafts[photo.uri]?.acknowledged === true} onChange={e => setBaselineDrafts(old => ({ ...old, [photo.uri]: { ...old[photo.uri], acknowledged: e.target.checked } }))}/> I verified this is the original camera time.</label>
+              <button onClick={() => saveBaseline(photo)}>Confirm for review</button>
+              {baselineErrors[photo.uri] && <span className="error">{baselineErrors[photo.uri]}</span>}
+              {baselines[photo.uri] && <><span>Original time recorded for this review.</span><button onClick={() => { setBaselines(old => { const next = { ...old }; delete next[photo.uri]; return next; }); setConfirmedZone(false); }}>Clear reviewed time</button></>}
+            </details>
+            <label>Assignment <select value={v.chosen} disabled={pairingIncomplete} onChange={e => setMoves(old => ({ ...old, [photo.uri]: e.target.value }))}>
+              <option value="">Unassigned</option>
+              {sessions.map((session, i) => <option key={sessionKey(session)} value={sessionKey(session)}>{sessionLabel(session, i)}</option>)}
+            </select></label>
+            {outside && <span>Outside this session's padded time window.</span>}
+            {pairingIncomplete ? <span>Complete date pairing to assign photos.</span> : manualMove ? <button onClick={() => setMoves(old => { const next = { ...old }; delete next[photo.uri]; return next; })}>Reset to suggestion</button> : v.suggestion.status === 'suggested' ? <span>Suggested by {v.suggestion.method} from {v.baselineSource}; review before use.</span> : v.suggestion.status === 'ambiguous' ? <span>The grouping is ambiguous; choose a dive manually.</span> : <span>No suggested dive; choose one manually if appropriate.</span>}
+            <span className="badge">{historyLabel(photo, history[photo.uri])}</span>
+            {history[photo.uri]?.candidates?.length > 0 && <ul>{history[photo.uri].candidates.map((candidate, i) => <li key={candidate.id || i}>Possible baseline: {candidate.originalFileName || 'name unknown'} · {candidate.originalCaptureTime || 'time unknown'}</li>)}</ul>}
+          </div></div>
+        </section>;
+      })()}</>}
+    </section>
+    <section className="panel"><h2>Review changes</h2>{error && <p className="error" role="alert">{error}</p>}<p>This snapshot estimates changes. To review exact edits, check original photo access and prepare drafts.</p><p>Android may hide existing photo GPS data. An unavailable location does not mean the photo has no location; exact original access must be verified before edits or backups.</p><div className="form"><label>GPS policy<select value={gpsMode} onChange={e => setGpsMode(e.target.value)}><option value="replace">Replace with assigned session GPS when available</option><option value="keep">Keep existing GPS</option></select></label><label className="check"><input type="checkbox" checked={renameEnabled} disabled={selectionMode === 'files'} onChange={e => setRenameEnabled(e.target.checked)}/> Show estimated filenames in the preview only</label><small>Filename estimates require a folder scan.</small></div><div className="actions"><button onClick={review} disabled={!photos.length || pairingIncomplete || rescanRequired.size > 0}>Create review snapshot</button>{snapshot && <><button onClick={recheck}>Recheck sources</button><button onClick={checkStorage}>Check storage</button></>}</div>{snapshot && <><p>{snapshot.files.length} photo(s) · {snapshot.files.filter(file => file.status === 'needs review').length} need review before preparing drafts</p><p>Known source size: {snapshot.knownBytes === null ? 'too large to total' : `${snapshot.knownBytes} bytes`}{snapshot.unknownSizes ? ` · ${snapshot.unknownSizes} size(s) unknown` : ''}. This is not a space-availability check; backups and staging will require additional space.</p><p>One backup of assigned photos: {bytesLabel(snapshot.backup.knownBytes)} of known source sizes{snapshot.backup.unknownSizes ? ` · ${snapshot.backup.unknownSizes} size(s) unknown` : ''}</p><DraftSpaceEstimate estimate={snapshot.draftSpace}/>{storageHints && <p>Currently available: primary shared storage {bytesLabel(storageHints.primaryAvailable)} · app storage {bytesLabel(storageHints.privateAvailable)}. These may share space, can change, and do not account for app quotas.</p>}<p>Size and modification time can reveal changes, but matching values do not prove a file is unchanged.</p><div className="form"><label>Show photos<select value={reviewFilter} onChange={e => { setReviewPage(0); setReviewFilter(e.target.value); }}><option value="all">All photos</option><option value="assigned">Assigned</option><option value="unassigned">Unassigned</option><option value="missing-time">Missing capture time</option><option value="existing-gps">Existing readable GPS</option><option value="raw-companion">Possible ORF companion</option><option value="rename-collision">Filename collisions</option><option value="exif-description">EXIF description reported</option><option value="xmp-description">XMP description reported</option></select></label></div><p>{filteredReviewFiles.length} of {snapshot.files.length} match this filter</p><PageControls page={currentReviewPage} count={filteredReviewFiles.length} size={REVIEW_PAGE_SIZE} onChange={setReviewPage} label="Review pages"/><ul className="sessions">{visibleReviewFiles.map(file => <li key={file.source.uri}><div><strong>{file.source.name}</strong><span>Size: {file.source.size >= 0 ? `${file.source.size} bytes` : 'unknown'} · {file.companion}{file.companionName && ` (${file.companionName})`}</span><span>Camera: {[file.cameraMake, file.cameraModel].filter(Boolean).join(' ') || 'unknown'} · dimensions reported by metadata: {file.imageWidth && file.imageHeight ? `${file.imageWidth} × ${file.imageHeight}` : 'unknown'}</span><span>Source check: {rechecks[file.source.uri] || 'not checked'}</span><span>Current capture time: {file.currentTime || 'unknown'}{file.currentSubseconds ? `.${file.currentSubseconds}` : ''}</span><span>EXIF digitized time: {file.digitizedTime || 'unknown'} · EXIF modification time: {file.metadataModifiedTime || 'unknown'}</span><span>Reviewed original time: {file.originalTime || 'not supplied'} · {file.baselineSource}</span><span>Embedded baseline: {file.reportedBaseline || 'not available'}{file.reportedSubseconds ? `.${file.reportedSubseconds}` : ''} · original offset: {file.reportedOriginalOffset || 'unknown'} · {file.provenance}</span><span>Embedded original filename: {file.reportedOriginalFileName || 'unknown'} · first job: {file.reportedInitialJobId || 'unknown'} · latest job: {file.reportedLastAppliedJobId || 'unknown'}</span><span>Embedded latest timezone: {file.reportedLastAppliedZone || 'unknown'} · offset: {file.reportedLastAppliedOffset || 'unknown'} · review required</span><span>Estimate: {file.estimatedTime || 'unknown'} · baseline unverified</span><span>Assignment: {file.assignment || 'Unassigned'}</span><span>GPS: {gpsLabel(file.currentGps)} → {gpsLabel(file.proposedGps)} ({file.gpsAction})</span><span>EXIF description: {file.exifDescriptionState === 'reported' ? file.exifDescription || '(empty)' : file.exifDescriptionState}</span><span>XMP x-default in readable packet: {file.xmpDescriptionState === 'reported' ? file.xmpDescription || '(empty)' : file.xmpDescriptionState}{file.xmpDescriptionAlternatives ? ` · ${file.xmpDescriptionAlternatives} language(s)` : ''}</span><span>Other XMP and IPTC descriptions are not fully checked</span><span>Session description: {file.status === 'unassigned' ? 'unchanged' : file.proposedDescription || 'none'}</span><span>Site timezone: {file.siteZone || 'not set'}{file.siteZone ? file.siteZoneConfirmed ? ' · confirmed' : ' · needs confirmation' : ''}</span><span>EXIF offset: {file.currentOffset || 'unknown'} → {file.offsetAction === 'keep' ? 'keep' : file.proposedOffset || 'unresolved'}</span>{renameEnabled && file.status !== 'unassigned' && <span>Filename estimate: {file.rename}</span>}{mtimeEnabled && file.status !== 'unassigned' && <span>File modification time estimate: {file.mtime}</span>}{file.renameCollisionCount > 0 && <span>Filename candidates already in use or reserved: {file.renameCollisionCount}</span>}{file.warnings.map(warning => <span key={warning}>{warning}</span>)}</div><span className="badge">{file.status === 'unassigned' ? 'Unassigned · unchanged' : 'Needs review'}</span></li>)}</ul></>}</section>
+    {snapshot && <section className="panel"><h2>Original photo access</h2><p>Android may ask for access to photos and their location metadata. The check reads and fingerprints the original bytes of each photo in this review; it can take time, and does not change photos or refresh the GPS shown above. You can recheck fingerprints during this review to spot content changes. A match describes the bytes at the time of recheck; it is not a backup or permission to edit.</p><div className="actions"><button onClick={() => checkOriginals('initial')} disabled={checkingOriginal || rescanRequired.size > 0}>{checkingOriginal ? 'Checking original access…' : 'Check original photo access'}</button>{!checkingOriginal && Object.values(originalChecks).some(value => value.sha256) && <button onClick={() => checkOriginals('compare')} disabled={rescanRequired.size > 0}>Recheck fingerprints</button>}{checkingOriginal && <button onClick={cancelOriginals} disabled={cancellingOriginal}>{cancellingOriginal ? 'Stopping…' : 'Cancel check'}</button>}</div>{checkingOriginal && originalProgress && <p role="status">Checking photo {originalProgress.current} of {originalProgress.total}…</p>}{Object.keys(originalChecks).length > 0 && <PagedRows items={snapshot.files} label="Original photo access" render={file => <li key={file.source.uri}><div><strong>{file.source.name}</strong><span>{originalAccessLabel(originalChecks[file.source.uri]?.state)}</span>{originalComparisons[file.source.uri] && <span className={originalComparisons[file.source.uri] === 'matched' ? '' : 'error'}>{originalComparisonLabel(originalComparisons[file.source.uri])}</span>}{originalChecks[file.source.uri]?.sha256 && <details><summary>Initial SHA-256 fingerprint</summary><code className="hash-value">{originalChecks[file.source.uri].sha256}</code></details>}</div></li>}/>}</section>}
+    {Capacitor.isNativePlatform() && <section className="panel">
+      <h2>Private draft previews</h2>
+      <p>Prepare copies to check the proposed time, location and description. Each photo needs an original-access check and a confirmed timezone. A backup and working copies use additional app storage; preservation can temporarily require a fourth copy.</p>
+      {writeAvailable ? <p>Review the prepared changes and warnings before confirming edits to the original JPEGs.</p>
+        : <p>{writeUnavailableReason ? `${writeUnavailableReason}.` : 'This build supports preparing and checking drafts.'} Apply is unavailable.</p>}
+      <div className="actions">
+        <button onClick={prepareDrafts} disabled={!snapshot || draftWorking || checkingOriginal || rescanRequired.size > 0}>Prepare drafts for assigned photos</button>
+        {draftWorking && draftProgress && <button onClick={cancelDrafts}>Stop preparing</button>}
+        <button onClick={refreshSavedDrafts} disabled={draftWorking}>Refresh saved drafts</button>
+        <button onClick={reviewPreparedBatch} disabled={draftWorking || batchSelection.length === 0 || batchSelection.length > 256}>Review selected drafts</button>
+        <button onClick={loadBatchHistory} disabled={draftWorking}>Check saved batches</button>
+      </div>
+      {draftStorageWarning && <p className="error" role="alert">{draftStorageWarning}</p>}
+      {batchSelection.length > 256 && <p className="error">Choose no more than 256 drafts at a time.</p>}
+      {batchReview && <section aria-label="Reviewed batch"><h3>Reviewed batch · {batchReview.items.length} photo(s)</h3><p>JPEG and ORF filenames stay the same. No file modification-time correction is planned. Android may update the JPEG file modification time when saving.</p><ul className="sessions">{batchReview.items.map(result => <li key={result.reviewId}><div><strong>{result.name}</strong><span>{result.batchState === 'COMMITTED' ? 'Already edited and checked' : result.batchState === 'NO_CHANGE' ? 'Already checked · no changes needed' : result.status === 'NO_CHANGE' ? 'No changes needed' : 'Prepared change'}</span><DraftDetails result={result}/>{result.warnings?.map(warning => <span key={warning} className="error">May remove {warning} metadata</span>)}</div></li>)}</ul>{writeAvailable && <button className="primary" onClick={applyReviewedBatch} disabled={draftWorking}>Apply reviewed edits</button>}</section>}
+      {writeAvailable && !editNotificationsEnabled && <div><p>Photo-edit notifications are disabled. Edits can continue in the background; return here to stop them or check progress.</p><button onClick={async () => {
+        try {
+          const result = await PhotoBrowser.requestEditNotifications();
+          setEditNotificationsEnabled(result.notificationsEnabled === true);
+          if (!result.notificationsEnabled) setDraftMessage('Notifications remain disabled. You can enable them in Android app settings, or return here for progress and Stop.');
+        } catch { setDraftMessage('Could not request notifications. You can enable them in Android app settings.'); }
+      }}>Enable edit notifications</button></div>}
+      {batchWriting && <div role="status"><p>Finished {batchProgress} of {batchTotal} photo(s).</p><button onClick={stopBatchWrite} disabled={batchStopping}>{batchStopping ? 'Finishing current photo…' : 'Stop after current photo'}</button></div>}
+      {batchResult && <section aria-label="Batch results"><h3>Batch results</h3>{batchResult.uncertain && <p>Some photos may have been edited. Check their write records below before trying again.</p>}{batchResult.preflightStop && <p>{preflightStopText(batchResult.reviewed.some(item => item.batchState === 'COMMITTED'))}</p>}<ul className="sessions">{batchResult.reviewed.map(item => {
+        const outcome = batchResult.items.find(entry => entry.reviewId === item.reviewId);
+        const labels = { COMMITTED: 'Edited and checked · backup retained', ALREADY_COMMITTED: 'Previously edited and checked · backup retained', NO_CHANGE: 'No changes needed', NEEDS_REVIEW: 'Needs review before editing', NEEDS_RECOVERY: 'Check write record and restore if needed' };
+        const stoppedHere = batchResult.preflightStop?.reviewId === item.reviewId;
+        const reason = stoppedHere ? batchAttemptReasonText(batchResult.preflightStop.reason)
+          : outcome?.status === 'NEEDS_REVIEW' || outcome?.status === 'NEEDS_RECOVERY' ? batchAttemptReasonText(outcome.reason) : '';
+        const previouslyCompleted = batchResult.preflightStop && item.batchState === 'COMMITTED' ? 'Previously edited and checked' :
+          batchResult.preflightStop && item.batchState === 'NO_CHANGE' ? 'Previously checked · no changes needed' : '';
+        const label = outcome ? labels[outcome.status] || 'Check write record' : batchResult.uncertain ? 'Status unknown · check write record'
+          : previouslyCompleted || (stoppedHere ? 'Needs review' : 'Not processed');
+        return <li key={item.reviewId}><div><strong>{item.name}</strong><span>{label}</span>{reason && <span>{reason}</span>}{outcome?.gallery && <span>{outcome.gallery === 'SCANNED' ? 'Gallery scan completed' : 'Gallery refresh could not be confirmed · it may show old details'}</span>}</div></li>;
+      })}</ul></section>}
+      {batchHistory && <section aria-label="Saved batches"><h3>Saved batches</h3><p>These records describe what happened at the time. Photos may have changed since then. Check a photo's write record below to restore its backup.</p><p>Exported reports include filenames, planned capture times, locations, descriptions and photo fingerprints. They are not a full original metadata inventory.</p>{batchHistory.length === 0 ? <p>No confirmed batches found.</p> : batchHistory.map(batch => <details key={batch.batchId}><summary>Batch {batch.batchId.slice(0, 8)} · {batch.available ? `${batch.photos.length} photo(s)` : 'needs review'}</summary>{!batch.available ? <p>Could not read this batch. Check saved drafts and keep any backups.</p> : <>{timestampEvidenceWarning({ timestampEvidenceStatus: batch.timestampEvidenceStatus }) && <p role="alert">{timestampEvidenceWarning({ timestampEvidenceStatus: batch.timestampEvidenceStatus })} Batch results need review.</p>}<button disabled={draftWorking} onClick={() => exportSavedBatch(batch)}>Export batch report</button>{batch.attemptReviewId && <p>{batch.attemptPhase === 'PREFLIGHT' ? 'Last check stopped on' : 'Last photo being processed'}: {batch.photos.find(photo => photo.reviewId === batch.attemptReviewId)?.name || 'photo unavailable'}. Check its status below.</p>}
+        {batch.attemptRecordStatus === 'UNAVAILABLE' && <p role="alert">{describeSavedAttempt(batch)}</p>}
+        {batch.attemptState && !batch.attemptRecordStatus && !batch.timestampEvidenceStatus && <p>{describeSavedAttempt(batch)}</p>}
+        {writeAvailable && canReviewSavedBatch(batch) && <button disabled={draftWorking} onClick={() => reopenBatchReview(batch)}>Review remaining edits</button>}
+        <ul className="sessions">{batch.photos.map(photo => {
+        const labels = { PENDING: 'No completed edit recorded', NO_CHANGE: 'No changes were needed', COMMITTED: 'Edited and checked', COMMITTED_RESULT_MISSING: 'Edit checked · result record incomplete', NEEDS_RECOVERY: 'Check write record and restore if needed', RESTORED: 'Original restored', ABORTED: 'Unstarted write closed', CLEANUP_INTERRUPTED: 'Backup removal interrupted', CLEANED: 'Backup removed', EDITED_CLEANUP_INTERRUPTED: 'Edited photo · backup removal interrupted', EDITED_BACKUP_REMOVED: 'Edited photo · backup removed', NEEDS_REVIEW: 'Record needs review' };
+        return <li key={photo.reviewId}><div><strong>{photo.name || `Photo ${photo.reviewId.slice(0, 8)}`}</strong><span>{labels[photo.state] || 'Record needs review'}</span></div></li>;
+      })}</ul></>}</details>)}</section>}
+      {draftProgress && <p role="status">Preparing photo {draftProgress.current} of {draftProgress.total}…</p>}
+      {draftMessage && <p role="status">{draftMessage}</p>}
+      {snapshot && draftOutcomeFiles.length > 0 && <PagedRows items={draftOutcomeFiles} label="Prepared draft results" render={file => {
+        const outcome = draftOutcomes[file.source.uri], result = outcome.result;
+        return <li key={file.source.uri}><div><strong>{file.source.name}</strong>
+          {outcome.error ? <span className="error">{outcome.error}</span> : <><span>{result.status === 'NO_CHANGE' ? 'No changes needed' : 'Draft prepared'} · {result.corrected} · {result.offset}</span>
+            <DraftDetails result={result}/>
+            {result.warnings?.map(warning => <span key={warning} className="error">May remove {warning} metadata</span>)}</>}
+        </div></li>;
+      }}/>}
+      {draftItems.length > 0 && <><p>Saved private drafts and incomplete preparations</p><p>Known private draft files: {bytesLabel(sumKnownBytes(draftItems, 'bytes'))} · Original backup files: {bytesLabel(sumKnownBytes(draftItems.filter(item => item.hasBackupFile), 'backupBytes'))}. These are file sizes, not all app storage; an inventory does not verify that a backup can be restored.</p><p>Backups stay in the app until you remove them. Removing the app also removes its backups.</p><PagedRows items={draftItems} label="Saved private drafts" render={item => {
+        const checked = draftReopened[item.reviewId];
+        return <li key={item.reviewId}><div><strong>{item.name || `Draft ${item.reviewId.slice(0, 8)}`}</strong>
+          <span>{bytesLabel(item.bytes)} in known private files · {item.journalEvidence ? 'Write record · check status' : item.suspicious ? 'Needs review' : item.hasReview ? 'Saved draft' : 'Incomplete preparation'}</span>
+          <span>{item.hasBackupFile ? `Original backup file: ${bytesLabel(item.backupBytes)}` : 'No backup file in this inventory'}</span>
+          {checked?.error && <span className="error">{checked.error}</span>}
+          {checked?.recovery && <><span>Write record: {({ PREPARED: 'Prepared; no write recorded', WRITE_STARTED: 'Write interrupted', OUTPUT_VERIFIED: 'Edited photo checked; completion interrupted', COMMITTED: 'Edit completed', RESTORE_STARTED: 'Restore interrupted', RESTORED: 'Original restored', ABORTED: 'Unstarted write closed', CLEANUP_STARTED: 'Backup cleanup interrupted', CLEANED: 'Backup removed; record retained', COMMITTED_CLEANUP_STARTED: 'Edited photo · backup cleanup interrupted', COMMITTED_CLEANED: 'Edited photo · backup removed; record retained' })[checked.recovery.state] || 'Needs review'}</span><span>Current photo: {bytesLabel(checked.recovery.size)} · checked for recovery</span></>}
+          {checked?.result && <><span>Original and private copies checked · {checked.result.corrected} · {checked.result.offset}</span>
+            <label className="check"><input type="checkbox" disabled={draftWorking} checked={batchSelection.includes(item.reviewId)} onChange={e => { setBatchReview(null); setBatchSelection(old => e.target.checked ? [...old, item.reviewId] : old.filter(id => id !== item.reviewId)); }}/> Include in batch review</label>
+            <DraftDetails result={checked.result}/>
+            {checked.result.warnings?.map(warning => <span key={warning} className="error">May remove {warning} metadata</span>)}</>}
+        </div><div className="actions">
+          {!item.journalEvidence && item.hasReview && item.uri && <button disabled={draftWorking} onClick={() => manageDraft(item, 'check')}>Check again</button>}
+          {!item.journalEvidence && <button disabled={draftWorking} onClick={() => manageDraft(item, 'remove')}>Remove private copies</button>}
+          {['RESTORED', 'ABORTED', 'CLEANUP_STARTED'].includes(checked?.recovery?.state) && <button disabled={draftWorking} onClick={() => finishRecovery(item, checked.recovery, 'cleanup')}>{checked.recovery.state === 'CLEANUP_STARTED' ? 'Finish removing backup' : 'Remove private backup'}</button>}
+          {['COMMITTED', 'COMMITTED_CLEANUP_STARTED'].includes(checked?.recovery?.state) && <button disabled={draftWorking} onClick={() => finishRecovery(item, checked.recovery, 'cleanup-committed')}>{checked.recovery.state === 'COMMITTED_CLEANUP_STARTED' ? 'Finish removing original backup' : 'Remove original backup'}</button>}
+          {item.journalEvidence && item.hasReview && item.uri && <button disabled={draftWorking} onClick={() => manageDraft(item, 'inspect-recovery')}>Check write record</button>}
+          {['COMMITTED', 'COMMITTED_CLEANED', 'RESTORED'].includes(checked?.recovery?.state) && <button disabled={draftWorking} onClick={() => refreshWriteGallery(item, checked.recovery)}>Refresh gallery</button>}
+          {checked?.recovery?.state === 'PREPARED' && <button disabled={draftWorking} onClick={() => finishRecovery(item, checked.recovery, 'abort')}>Close unstarted write</button>}
+          {['WRITE_STARTED', 'OUTPUT_VERIFIED', 'COMMITTED', 'RESTORE_STARTED'].includes(checked?.recovery?.state) && <button disabled={draftWorking} onClick={() => finishRecovery(item, checked.recovery, 'restore')}>Restore original backup</button>}
+        </div></li>;
+      }}/></>}
+    </section>}
+  </main>;
+}
+createRoot(document.getElementById('root')).render(<App/>);

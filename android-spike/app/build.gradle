@@ -1,0 +1,39 @@
+plugins { id 'com.android.application' }
+
+def signingProperties = new Properties()
+def signingFile = rootProject.file('../keystore.properties')
+if (signingFile.exists()) {
+    signingFile.withInputStream { signingProperties.load(it) }
+}
+
+android {
+    namespace 'cc.fishese.pme.spike'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'cc.fishese.pme.spike'
+        minSdk 26
+        targetSdk 36
+    }
+    signingConfigs {
+        spike {
+            if (signingFile.exists()) {
+                def configuredStore = new File(signingProperties.getProperty('storeFile'))
+                storeFile configuredStore.isAbsolute() ? configuredStore : new File(rootProject.projectDir.parentFile, configuredStore.path)
+                storePassword signingProperties.getProperty('storePassword')
+                keyAlias signingProperties.getProperty('keyAlias')
+                keyPassword signingProperties.getProperty('keyPassword')
+            }
+        }
+    }
+    buildTypes { debug { signingConfig signingFile.exists() ? signingConfigs.spike : null } }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    if (System.getenv('PME_EXIFTOOL_SPIKE') == '1') {
+        def spikeAbi = System.getenv('PME_EXIFTOOL_ABI') ?: 'x86_64'
+        if (!(spikeAbi in ['x86_64', 'arm64-v8a'])) throw new GradleException('Unsupported spike ABI')
+        sourceSets.main.assets.srcDir rootProject.file('../.tools/perl-assets')
+        sourceSets.main.jniLibs.srcDir rootProject.file('../.tools/exiftoolwrapper-reference/app/src/main/jniLibs')
+        defaultConfig { ndk { abiFilters spikeAbi } }
+        packaging { jniLibs { useLegacyPackaging true } }
+    }
+}
+dependencies { implementation 'androidx.exifinterface:exifinterface:1.4.2' }
