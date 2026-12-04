@@ -33,6 +33,16 @@ function mockBridge() {
   if (!localStorage.getItem('pme.sessions.v1')) localStorage.setItem('pme.sessions.v1', JSON.stringify(sessions));
   const responses = {
     choosePhotos: { photos, persisted: true },
+    chooseFolder: {
+      photos: photos.map((p, idx) => idx === 0
+        ? { ...p, companion: 'ORF candidate', companionName: 'first.orf', companionUri: 'content://pme-synthetic/first-orf' }
+        : { ...p, companion: 'none found' }),
+      orphanRaws: [],
+      occupiedNames: ['first.jpg', 'first.orf', 'second.jpg'],
+      folder: 'primary:testexif',
+      folderUri: 'content://pme-synthetic/tree/testexif',
+      persisted: true,
+    },
     resumePhotos: { photos },
     forgetPhotos: {},
     listDraftReviews: { items: [] },
@@ -67,7 +77,7 @@ function mockBridge() {
         return {
           batchId: 'b'.repeat(32),
           reviewToken: 't'.repeat(64),
-          items: options.reviewIds.map((reviewId, i) => ({ reviewId, name: `photo-${i + 1}.jpg`, status: 'MATCHES_DRAFT', original: '2024:01:01 09:00:00', corrected: '2024:01:01 09:00:00', zone: 'UTC', offset: '+00:00', stagedSize: 2048, gpsAction: 'keep', warnings: [] })),
+          items: options.reviewIds.map((reviewId, i) => ({ reviewId, name: i === 0 ? 'first.jpg' : 'second.jpg', uri: 'content://pme-synthetic/' + (i === 0 ? 'first' : 'second'), status: 'MATCHES_DRAFT', original: '2024:01:01 09:00:00', corrected: '2024:01:01 09:00:00', zone: 'UTC', offset: '+00:00', stagedSize: 2048, gpsAction: 'keep', warnings: [] })),
         };
       }
       return responses[name] ?? {};
@@ -401,10 +411,25 @@ try {
   await waitFor(`${containsPhoto('First dive', 'first')} && (${override(0)}).value === '60'`);
   assert.equal(await evaluate(`JSON.parse(localStorage.getItem('pme.batch.v1')).moves['content://pme-synthetic/first']`),
     await evaluate(`(${group('First dive')}).dataset.photoGroup`));
-  // Verify one-tap Prepare & Review pipeline runs access -> drafts -> batch review cleanly.
+  // Verify rename is disabled in individual-file mode, then switch to folder mode and test configurable rename + Prepare & Review.
+  assert.equal(await evaluate(`document.querySelector('.rename-config input[type="checkbox"]').disabled`), true);
+  await evaluate(`(${button('Choose photo folder')}).click()`);
+  await waitFor(`!document.querySelector('.rename-config input[type="checkbox"]').disabled`);
+  await evaluate(`(() => {
+    const cb = document.querySelector('.rename-config input[type="checkbox"]');
+    if (cb && !cb.checked) cb.click();
+  })()`);
+  await waitFor(`!!document.querySelector('.rename-template-box select')`);
+  await evaluate(`(() => {
+    const sel = document.querySelector('.rename-template-box select');
+    const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set;
+    setter.call(sel, 'timestamp_orig');
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await waitFor(`document.querySelector('.rename-template-box')?.textContent.includes('_first.jpg') && document.querySelector('.rename-template-box')?.textContent.includes('_first.orf')`);
   await evaluate(`(${button('Prepare & Review 2 photo(s)')}).click()`);
-  await waitFor(`document.body.textContent.includes('Ready to apply · 2 photo(s)')`);
-  console.log('Session clocks, per-photo draft payloads, undo and redo across clocks, batch draft checks, compact row layout, saved session sets, and one-tap Prepare & Review passed.');
+  await waitFor(`document.body.textContent.includes('Ready to apply · 2 photo(s)') && document.body.textContent.includes('Will rename 2 JPEG(s) + 1 ORF(s)')`);
+  console.log('Session clocks, per-photo draft payloads, undo and redo across clocks, batch draft checks, compact row layout, saved session sets, configurable renaming, and one-tap Prepare & Review passed.');
 } finally {
   clearTimeout(timeout);
   browser.kill();

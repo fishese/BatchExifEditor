@@ -165,3 +165,5 @@ p[role=status]{background:#eef7f5;border-left:3px solid #176c67;color:#174745;bo
 .rename-template-box{display:grid;gap:6px;padding:8px 10px;border:1px solid #d5d0c4;border-radius:8px;background:#faf8f3}
 .token-chips{display:flex;flex-wrap:wrap;gap:4px}
 .token-chips button{padding:3px 7px;min-height:28px;font-size:.75rem;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;border-radius:6px;background:#edf3f2;border-color:#c6d5d3;color:#184b4b}
+.bulk-assign-bar{margin-top:6px}
+.bulk-assign-bar select{font:inherit;font-size:.81rem;width:100%;max-width:340px;padding:5px 8px;border:1px solid #b9ceca;border-radius:7px;background:#f7fbfa;color:#184b4b;font-weight:600}

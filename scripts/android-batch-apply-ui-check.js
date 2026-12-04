@@ -287,8 +287,8 @@ try {
       ...(phonePicker ? ['EXIF GPS: Replace with -12.345678, -45.123456'] : []),
       ...(uiPrepared ? ['Prepared EXIF capture time: 2026:02:23 23:59:55.123', 'Asia/Singapore', '+08:00'] : [])]));
     const reviewedText = await evaluate(`(${reviewed}).textContent`);
-    for (const part of ['Prepared EXIF capture time', `XMP description: ${expectedDescription}`, 'JPEG and ORF filenames stay the same',
-      'No file modification-time correction is planned', 'Android may update the JPEG file modification time when saving'])
+    for (const part of ['Prepared EXIF capture time', `XMP description: ${expectedDescription}`, 'Filenames stay the same.',
+      'Verified original backups will be kept in this app until removed.'])
       if (!reviewedText.includes(part)) throw new Error(`Reviewed edit detail missing: ${part}`);
     await evaluate("[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Apply reviewed edits').click()");
     if (dialogCount !== 1 || await evaluate("!!document.querySelector('[aria-label=\"Batch results\"]')")) throw new Error('Declined confirmation did not leave the review unchanged');

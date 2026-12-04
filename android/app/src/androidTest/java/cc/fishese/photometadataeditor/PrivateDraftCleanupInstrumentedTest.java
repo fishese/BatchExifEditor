@@ -126,4 +126,23 @@ public class PrivateDraftCleanupInstrumentedTest {
         assertFalse(Files.exists(record));
         assertFalse(Files.exists(backup));
     }
+
+    @Test public void discardIncompleteRefusesCompletedReviewsAndJournalsButCleansOrphans() throws Exception {
+        PrivateDraftWorkflow workflow = new PrivateDraftWorkflow(root);
+        Path reviewFile = root.resolve("reviews").resolve(ID + ".review");
+        Files.write(reviewFile, new byte[] {9});
+        assertThrows(IOException.class, () -> workflow.discardIncomplete(ID));
+        assertTrue(Files.exists(backup));
+
+        Files.delete(reviewFile);
+        Path partialJournal = root.resolve("journals").resolve(ID + ".00.partial");
+        Files.write(partialJournal, new byte[] {7});
+        assertThrows(IOException.class, () -> workflow.discardIncomplete(ID));
+        assertTrue(Files.exists(backup));
+
+        Files.delete(partialJournal);
+        workflow.discardIncomplete(ID);
+        assertFalse(Files.exists(stage));
+        assertFalse(Files.exists(backup));
+    }
 }

@@ -231,4 +231,22 @@ final class PrivateDraftWorkflow {
             PrivateDraftInventory.discard(root, id, operation, guard);
         }
     }
+    /**
+     * Explicitly confirmed cleanup for orphaned incomplete preparations only.
+     * Refuses if a completed review (.review) or any write/recovery journal exists.
+     */
+    void discardIncomplete(String id) throws Exception {
+        if (id == null || !id.matches("[a-f0-9]{32}")) throw new IllegalArgumentException("Invalid draft ID");
+        try (EditJournalStore.OperationGuard operation = journals.acquireOperation(); EditJournalStore.Guard guard = journals.acquire(id)) {
+            DraftPreparationCheck held = () -> EditJournalStore.requirePhotoOperation(root, id, operation, guard);
+            held.check();
+            journals.requireNoTimestampEvidence(operation);
+            journals.syncForEffect(operation);
+            if (journals.hasEvidence(id)) throw new IOException("A write or recovery journal needs review before cleanup");
+            if (Files.exists(root.resolve("reviews").resolve(id + ".review"), LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Completed draft review cannot be force-discarded as incomplete");
+            }
+            PrivateDraftInventory.discard(root, id, operation, guard);
+        }
+    }
 }

@@ -513,9 +513,13 @@ public final class PhotoBrowserPlugin extends Plugin {
             draftThread = new Thread(() -> {
                 try {
                     Path root = getContext().getFilesDir().toPath().resolve("private-draft-reviews");
-                    String raw = call.getString("uri");
-                    OriginalBackupPreparer.Source source = raw == null ? null : new MediaStoreOriginalSource(getContext(), Uri.parse(raw));
-                    new PrivateDraftWorkflow(root).discard(call.getString("reviewId"), source);
+                    if (Boolean.TRUE.equals(call.getBoolean("forceIncomplete")) && Boolean.TRUE.equals(call.getBoolean("confirmed"))) {
+                        new PrivateDraftWorkflow(root).discardIncomplete(call.getString("reviewId"));
+                    } else {
+                        String raw = call.getString("uri");
+                        OriginalBackupPreparer.Source source = raw == null ? null : new MediaStoreOriginalSource(getContext(), Uri.parse(raw));
+                        new PrivateDraftWorkflow(root).discard(call.getString("reviewId"), source);
+                    }
                     releaseDraftThread(); call.resolve();
                 } catch (Exception e) {
                     releaseDraftThread();
@@ -768,10 +772,12 @@ public final class PhotoBrowserPlugin extends Plugin {
     }
     public void sharedIntentReceived() { notifyListeners("sharedImport", new JSObject(), true); }
     @PluginMethod public void selectSessionJson(PluginCall call) {
-        getActivity().runOnUiThread(() -> {
+        Activity activity = getActivity();
+        if (!(activity instanceof MainActivity)) { call.reject("Return to the app before importing sessions."); return; }
+        activity.runOnUiThread(() -> {
             try {
                 String id = java.util.UUID.randomUUID().toString();
-                ((MainActivity) getActivity()).launchSessionImport(id);
+                ((MainActivity) activity).launchSessionImport(id);
                 JSObject result = new JSObject(); result.put("id", id); result.put("status", "waiting"); call.resolve(result);
             } catch (Exception failed) { call.reject("Could not open session import. Finish or cancel any pending import first."); }
         });
@@ -788,7 +794,8 @@ public final class PhotoBrowserPlugin extends Plugin {
     }
     void appPaused() { synchronized (originalLock) { if (originalThread != null) originalThread.interrupt(); } requestDraftStop(); notifyListeners("appPaused", new JSObject()); }
     @PluginMethod public void readSharedImport(PluginCall call) {
-        Intent intent = getActivity().getIntent();
+        Activity activity = getActivity();
+        Intent intent = activity == null ? null : activity.getIntent();
         if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction()) || !"application/json".equals(intent.getType())) { call.resolve(new JSObject()); return; }
         Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
         intent.setAction(null);
@@ -1066,25 +1073,42 @@ public final class PhotoBrowserPlugin extends Plugin {
                     if (!jpegCounts.containsKey(candidate.name.substring(0, dot).toLowerCase(Locale.ROOT))) orphanRaws.add(candidate.name);
                 }
                 java.util.Collections.sort(orphanRaws, String.CASE_INSENSITIVE_ORDER);
-                JSArray photos = new JSArray();
+                List<Item> jpegItems = new ArrayList<>();
                 for (Item item : items) {
                     String lower = item.name.toLowerCase(Locale.ROOT);
-                    if (!(lower.endsWith(".jpg") || lower.endsWith(".jpeg"))) continue;
-                    Uri uri = DocumentsContract.buildDocumentUriUsingTree(tree, item.id);
-                    JSObject photo = new JSObject(); photo.put("name", item.name); photo.put("uri", uri.toString()); photo.put("size", item.size); photo.put("modified", item.modified);
-                    String stem = item.name.substring(0, item.name.lastIndexOf('.')).toLowerCase(Locale.ROOT);
-                    int matches = rawCounts.containsKey(stem) ? rawCounts.get(stem) : 0;
-                    int matchingJpegs = jpegCounts.containsKey(stem) ? jpegCounts.get(stem) : 0;
-                    photo.put("companion", matches == 0 ? "none found" : matches == 1 && matchingJpegs == 1 ? "ORF candidate" : "ambiguous ORF");
-                    if (matches == 1 && matchingJpegs == 1) {
-                        photo.put("companionName", rawNames.get(stem));
-                        String rawId = rawIds.get(stem);
-                        if (rawId != null) photo.put("companionUri", DocumentsContract.buildDocumentUriUsingTree(tree, rawId).toString());
-                    }
-                    photo.put("history", "unchecked");
-                    readMetadata(photo, uri);
-                    photos.put(photo);
+                    if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) jpegItems.add(item);
                 }
+                JSObject[] scannedPhotos = new JSObject[jpegItems.size()];
+                int threads = Math.min(4, Math.max(1, Runtime.getRuntime().availableProcessors()));
+                java.util.concurrent.ExecutorService scanPool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+                try {
+                    List<java.util.concurrent.Future<?>> tasks = new ArrayList<>(jpegItems.size());
+                    for (int idx = 0; idx < jpegItems.size(); idx++) {
+                        final int index = idx;
+                        final Item item = jpegItems.get(idx);
+                        tasks.add(scanPool.submit(() -> {
+                            Uri uri = DocumentsContract.buildDocumentUriUsingTree(tree, item.id);
+                            JSObject photo = new JSObject(); photo.put("name", item.name); photo.put("uri", uri.toString()); photo.put("size", item.size); photo.put("modified", item.modified);
+                            String stem = item.name.substring(0, item.name.lastIndexOf('.')).toLowerCase(Locale.ROOT);
+                            int matches = rawCounts.containsKey(stem) ? rawCounts.get(stem) : 0;
+                            int matchingJpegs = jpegCounts.containsKey(stem) ? jpegCounts.get(stem) : 0;
+                            photo.put("companion", matches == 0 ? "none found" : matches == 1 && matchingJpegs == 1 ? "ORF candidate" : "ambiguous ORF");
+                            if (matches == 1 && matchingJpegs == 1) {
+                                photo.put("companionName", rawNames.get(stem));
+                                String rawId = rawIds.get(stem);
+                                if (rawId != null) photo.put("companionUri", DocumentsContract.buildDocumentUriUsingTree(tree, rawId).toString());
+                            }
+                            photo.put("history", "unchecked");
+                            readMetadata(photo, uri);
+                            scannedPhotos[index] = photo;
+                        }));
+                    }
+                    for (java.util.concurrent.Future<?> task : tasks) task.get();
+                } finally {
+                    scanPool.shutdownNow();
+                }
+                JSArray photos = new JSArray();
+                for (JSObject photo : scannedPhotos) if (photo != null) photos.put(photo);
                 JSArray orphans = new JSArray(); for (String name : orphanRaws) orphans.put(name);
                 JSObject response = new JSObject(); response.put("photos", photos); response.put("orphanRaws", orphans); response.put("occupiedNames", occupiedNames); response.put("folder", treeId); response.put("folderUri", tree.toString()); response.put("persisted", persisted); call.resolve(response);
             } catch (Exception e) { call.reject("Could not scan the folder. Check that it is available and choose it again.", e); }

@@ -1,5 +1,14 @@
 # M0a status — updated 2026-12-04
 
+## Codebase audit fixes, performance optimizations, and UX polish — 2026-12-04
+
+A full pass over `web/`, `src/`, and `android/` addressed state-persistence bugs, idle resource usage, scan/thumbnail latency, and storage-cleanup friction:
+- **Bug fixes**: `applySelectedPhotos` and `restoreBatchOptions` no longer overwrite saved `renameEnabled` / `mtimeEnabled` preferences when switching between individual files, folders, or older saved batches; `rememberedBatch` and workspace snapshots now persist `renamePreset` and `customRenameTemplate`; changing rename templates immediately invalidates stale review snapshots; `DraftDetails` reflects planned target filenames instead of hardcoding `keep existing`; and `PhotoBrowserPlugin.selectSessionJson` / `readSharedImport` guard against detached null Activities.
+- **Performance & battery optimizations**: Eliminated both 1-second unconditional background bridge polling timers (`batchWriteStatus` and `readSessionJson` now run on mount and `visibilitychange`, polling only while an active mutation/import is in flight); parallelized folder JPEG EXIF/XMP metadata extraction across a bounded 4-thread pool in `PhotoBrowserPlugin.scanTree` while preserving exact item order; and added a 300-entry in-memory LRU thumbnail cache in `web/main.jsx` (cleared on photo-list changes) to avoid repeat JNI/Base64 decodes when moving photos across dive groups or opening details.
+- **Storage cleanup & UX improvements**: Added one-tap **Remove backups for completed edits** (verifying each committed photo's SHA-256 before removing its backup) and an explicitly confirmed orphan fallback in **Remove incomplete preparations** (`PrivateDraftWorkflow.discardIncomplete`, strictly refusing completed `.review` records or any write/recovery journal); added an inline **Rescan folder/photos now** button inside **Batch results**, a **Move all unassigned photos** dropdown in the Unassigned group, dive group corrected time-span summaries (`HH:MM–HH:MM`), live planned filenames in **Selected photo details**, and active option pills in **Review changes**.
+
+All 166 JavaScript tests, 120 Android host tests, Android instrumentation test compilation (including new `PrivateDraftCleanupInstrumentedTest.discardIncompleteRefusesCompletedReviewsAndJournalsButCleansOrphans`), and headless Chromium UI checks (now also exercising folder-mode configurable renaming with ORF companions) passed; signed non-debuggable internal candidate version code 16 (`1.0-exif-internal.15`) was built, verified and installed over version 15 on the phone.
+
 ## Opt-in configurable photo renaming and file modification time (`mtime`) — 2026-12-04
 
 At the user's direction to enable practical Android-native renaming and file modification time updates (opt-in, off by default, with verified pre/post checks, per-photo status reporting, and revert support):
