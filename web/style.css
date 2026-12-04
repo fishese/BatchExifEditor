@@ -24,6 +24,12 @@ button:disabled{opacity:.52;cursor:not-allowed}
 .review-cta{padding:9px 16px;font-size:.92rem;font-weight:700;box-shadow:0 3px 10px #176c672e}
 .review-details{margin-top:8px;padding:7px 10px;background:#f5faf8;border:1px solid #dce9e6;border-radius:9px}
 .review-details summary{cursor:pointer;font-weight:650;font-size:.84rem;color:#184b4b}
+.issue-box{margin-top:8px;padding:9px 11px;background:#fff8e9;border:1px solid #e6d19e;border-radius:9px;display:grid;gap:6px}
+.issue-box strong{font-size:.85rem;color:#6c4f11}
+.issue-box p{margin:0;color:#5d4d27}
+.issue-box ul{list-style:none;padding:0;margin:0;display:grid;gap:6px}
+.issue-box li{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px;font-size:.82rem}
+.issue-box select{font:inherit;font-size:.82rem;padding:4px 7px;border:1px solid #c9b47c;border-radius:6px;background:#fff}
 .auto-cleanup-toggle{display:flex;align-items:flex-start;gap:8px;margin:10px 0 8px;padding:8px 10px;background:#f5faf8;border:1px solid #dce9e6;border-radius:8px;font-size:.82rem;line-height:1.32;color:#184b4b;font-weight:550}
 .auto-cleanup-toggle input{width:16px;height:16px;margin-top:1px;flex:none}
 .button input{display:none}

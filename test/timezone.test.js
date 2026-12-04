@@ -11,13 +11,14 @@ test('the device timezone suggestion requires a recognized named timezone', () =
   assert.equal(getDeviceTimeZone(() => { throw new Error(); }), '');
 });
 
-test('the batch site timezone defaults to the device only without a saved preference', () => {
+test('the batch site timezone defaults to the device when no saved preference is set or saved value is blank', () => {
   const deviceZone = 'Asia/Singapore';
   assert.equal(initialSiteZone(deviceZone, () => null), deviceZone);
   assert.equal(initialSiteZone(deviceZone, () => 'Asia/Tokyo'), 'Asia/Tokyo');
-  assert.equal(initialSiteZone(deviceZone, () => ''), '');
+  assert.equal(initialSiteZone(deviceZone, () => ''), deviceZone);
+  assert.equal(initialSiteZone(deviceZone, () => '   '), deviceZone);
   assert.equal(initialSiteZone('', () => null), '');
-  assert.equal(initialSiteZone(deviceZone, () => { throw new Error(); }), '');
+  assert.equal(initialSiteZone(deviceZone, () => { throw new Error(); }), deviceZone);
 });
 
 test('zone resolution exposes DST gaps and overlaps without guessing', () => {

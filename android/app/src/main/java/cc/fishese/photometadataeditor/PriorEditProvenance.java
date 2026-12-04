@@ -20,16 +20,21 @@ final class PriorEditProvenance {
 
     static PriorEditProvenance inspect(ExifInterface current, ExifTagInventory.Inventory tags, String packet, CaptureTimePlan next) throws Exception {
         Map<String, String> fields = XmpDescriptionDraft.readProvenance(packet);
-        Set<String> required = new HashSet<>(Arrays.asList("provenanceVersion", "originalCaptureTimeStatus", "originalCaptureTime",
+        String captureStatus = fields.get("originalCaptureTimeStatus");
+        boolean originalPresent = "present".equals(captureStatus);
+        if (!originalPresent && !"missing".equals(captureStatus)) throw new IOException("Prior edit baseline requires review");
+        Set<String> required = new HashSet<>(Arrays.asList("provenanceVersion", "originalCaptureTimeStatus",
             "originalFileName", "initialJobId", "lastAppliedJobId", "originalOffsetTimeStatus", "originalSubsecondsStatus",
             "lastAppliedZone", "lastAppliedOffsetTime", "lastAppliedCaptureTime"));
+        if (originalPresent) required.add("originalCaptureTime");
         if ("present".equals(fields.get("originalOffsetTimeStatus"))) required.add("originalOffsetTime");
         else if (!"missing".equals(fields.get("originalOffsetTimeStatus"))) throw new IOException("Original offset status requires review");
-        if ("present".equals(fields.get("originalSubsecondsStatus"))) required.add("originalSubseconds");
-        else if (!"missing".equals(fields.get("originalSubsecondsStatus"))) throw new IOException("Original subseconds status requires review");
+        if ("present".equals(fields.get("originalSubsecondsStatus"))) {
+            if (!originalPresent) throw new IOException("Original subseconds status requires review");
+            required.add("originalSubseconds");
+        } else if (!"missing".equals(fields.get("originalSubsecondsStatus"))) throw new IOException("Original subseconds status requires review");
         if (!fields.keySet().equals(required) || !"1".equals(fields.get("provenanceVersion"))
-            || !"present".equals(fields.get("originalCaptureTimeStatus"))
-            || !next.original.equals(fields.get("originalCaptureTime"))
+            || (originalPresent && !next.original.equals(fields.get("originalCaptureTime")))
             || !java.util.Objects.equals(next.subseconds, fields.get("originalSubseconds"))
             || fields.get("originalFileName").isEmpty()
             || !fields.get("initialJobId").matches("[a-f0-9]{32}")

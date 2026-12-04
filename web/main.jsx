@@ -19,7 +19,7 @@ import { duplicateDiffs, prepareSessionImport, replaceDuplicate } from '../src/i
 import { compareOriginalFingerprints, normalizeOriginalAccess, normalizeSourceRechecks } from '../src/original-recheck.js';
 import { effectiveSessionZone, sessionZoneContext } from '../src/session-zones.js';
 import { assignedCaptureTime, lockChangedSessionClockSources, restoreSessionClockOverrides, sessionClockSeconds, setSessionClockOverride } from '../src/session-clock.js';
-import { getDeviceTimeZone, initialSiteZone } from '../src/timezone.js';
+import { getDeviceTimeZone, initialSiteZone, resolveWallTimeForPreview } from '../src/timezone.js';
 import { draftRequest } from '../src/draft-request.js';
 import { draftInventorySnapshot, runDraftOperation, timestampEvidenceWarning } from '../src/draft-inventory.js';
 import { batchAttemptReasonText, canReviewSavedBatch, describeSavedAttempt, preflightStopText, validateBatchResult } from '../src/batch-attempt.js';
@@ -191,6 +191,14 @@ function App() {
   const photoDetailRef = useRef(null);
   const [gpsMode, setGpsMode] = useState('replace');
   const [renameEnabled, setRenameEnabled] = useState(false);
+  const [allowMissingExif, setAllowMissingExif] = useState(() => {
+    try { return localStorage.getItem('pme.allowMissingExif.v1') === 'true'; } catch { return false; }
+  });
+  function toggleAllowMissingExif(checked) {
+    setAllowMissingExif(checked);
+    try { localStorage.setItem('pme.allowMissingExif.v1', checked ? 'true' : 'false'); } catch {}
+    if (snapshotRef.current) review({ allowMissingExif: checked });
+  }
   const [snapshot, setSnapshot] = useState(null);
   const [reviewFilter, setReviewFilter] = useState('all');
   const [reviewPage, setReviewPage] = useState(0);
@@ -798,7 +806,7 @@ function App() {
     sessionsRef.current = restoredSessions;
     setSessions(restoredSessions);
     setDuplicateReviews([]); setManual(false); setEditingKey(null);
-    const nextZone = workspace.siteZone || '';
+    const nextZone = workspace.siteZone?.trim() || deviceZone;
     setSiteZone(nextZone);
     try { localStorage.setItem('pme.preferredZone', nextZone); } catch {}
     setZoneSuggestions(structuredClone(workspace.zoneSuggestions || {}));
@@ -988,7 +996,7 @@ function App() {
     setOffset('0');
     setNotice('The date shift or anchor photo changed or became unavailable. The anchor clock estimate was cleared.');
   }, [staleAnchorClock]);
-  useEffect(() => { setSnapshot(null); setRechecks({}); setStorageHints(null); }, [photos, sessions, offset, sessionClockOverrides, datePairing, alignedDays, staleAnchorClock, confirmedLocal, siteZone, confirmedZone, zoneSuggestions, zoneConfirmations, moves, gpsMode, renameEnabled, occupiedNames, history, baselines, zoneResults, zoneChoices, mtimeEnabled, matchingMode, batchGap]);
+  useEffect(() => { setSnapshot(null); setRechecks({}); setStorageHints(null); }, [photos, sessions, offset, sessionClockOverrides, datePairing, alignedDays, staleAnchorClock, confirmedLocal, siteZone, confirmedZone, zoneSuggestions, zoneConfirmations, moves, gpsMode, renameEnabled, occupiedNames, history, baselines, zoneResults, mtimeEnabled, matchingMode, batchGap]);
   useEffect(() => { zoneGeneration.current++; setZoneResults({}); setZoneChoices({}); setResolvingZones(false); }, [photos, sessions, offset, sessionClockOverrides, datePairing, alignedDays, staleAnchorClock, siteZone, confirmedZone, zoneSuggestions, zoneConfirmations, moves, history, baselines, matchingMode, batchGap]);
   const hasClockOverrides = Object.keys(sessionClockOverrides).length > 0;
   const clockOverrideMoves = hasClockOverrides ? moves : null;
@@ -1136,21 +1144,77 @@ function App() {
   const currentReviewPage = Math.min(reviewPage, Math.max(0, Math.ceil(filteredReviewFiles.length / REVIEW_PAGE_SIZE) - 1));
   const visibleReviewFiles = filteredReviewFiles.slice(currentReviewPage * REVIEW_PAGE_SIZE, (currentReviewPage + 1) * REVIEW_PAGE_SIZE);
   useEffect(() => { setReviewPage(0); }, [snapshot, reviewFilter]);
-  function review() {
+  function isValidIanaZone(zone) {
+    if (typeof zone !== 'string' || !/^[A-Za-z]/.test(zone.trim())) return false;
+    try { new Intl.DateTimeFormat('en', { timeZone: zone.trim() }); return true; }
+    catch { return false; }
+  }
+  function review(overrides = {}) {
     if (pairingIncomplete) { setError('Choose a photo and dive with available dates before reviewing changes.'); return; }
     if (pendingSourceMutation.current && !pendingSourceMutation.current.settled) { setError('An edit or restore may still be finishing. Check saved batches and write records before reviewing again.'); return; }
     if (rescanRequired.size) { setError('Some photos require a fresh scan before another review.'); return; }
     setRechecks({}); setStorageHints(null);
+    const nextAllowMissingExif = overrides.allowMissingExif ?? allowMissingExif;
+    const nextZoneChoices = overrides.zoneChoices ?? zoneChoices;
+    const batchZoneOverride = overrides.siteZone !== undefined ? overrides.siteZone : siteZone;
+    const fallbackBatchZone = (batchZoneOverride || '').trim() || deviceZone;
     const items = photos.map(photo => {
       const view = photoView(photo);
       const entry = view.chosen === '' ? null : sessionLookup.get(view.chosen);
-      const session = entry?.session || null, zone = zoneForSession(session);
+      const session = entry?.session || null;
+      const rawZone = zoneForSession(session);
+      const sessionZoneText = session && typeof zoneSuggestions[sessionKey(session)] === 'string' ? zoneSuggestions[sessionKey(session)].trim() : '';
+      const resolvedZoneName = sessionZoneText || fallbackBatchZone;
+      const resolvedZoneConfirmed = session ? (rawZone.confirmed || isValidIanaZone(resolvedZoneName)) : false;
+      const sessionFallback = session && nextAllowMissingExif && !photo.captureTime ? matchingSessionWallTime(session.start, deviceZone) : null;
+      const effectiveCorrected = view.corrected || sessionFallback;
       const clockOverride = sessionClockOverrides[view.chosen] ? { seconds: view.override, batchSeconds: usableOffset ? seconds : null } : null;
-      const zoneResult = zoneResults[photo.uri];
-      return { photo, session, corrected: view.corrected, clockOverride, baseline: baselineForPhoto(photo, baselines[photo.uri]), assignment: session ? sessionLabel(session, entry.index) : null, zoneResolution: zoneResult?.zone === zone.zone && zoneResult.wallTime === view.corrected ? zoneResult : null, siteZone: zone.zone, zoneConfirmed: zone.confirmed, chosenInstant: zoneChoices[photo.uri] };
+      const nativeResult = zoneResults[photo.uri];
+      const matchingNative = nativeResult?.zone === resolvedZoneName && nativeResult.wallTime === effectiveCorrected ? nativeResult : null;
+      const zoneResolution = matchingNative || (session && resolvedZoneConfirmed && effectiveCorrected ? resolveWallTimeForPreview(effectiveCorrected, resolvedZoneName) : null);
+      return {
+        photo,
+        session,
+        corrected: effectiveCorrected,
+        clockOverride,
+        baseline: baselineForPhoto(photo, baselines[photo.uri]),
+        assignment: session ? sessionLabel(session, entry.index) : null,
+        zoneResolution,
+        siteZone: resolvedZoneName,
+        zoneConfirmed: resolvedZoneConfirmed,
+        chosenInstant: nextZoneChoices[photo.uri],
+      };
     });
     const estimates = renameEnabled ? estimateRenames(items, occupiedNames) : {};
-    setSnapshot(createReviewSnapshot(items.map(item => ({ ...item, renameEstimate: estimates[item.photo.uri] })), gpsMode, { zoneConfirmed: batchZoneConfirmed, mtimeEnabled, renameEnabled }));
+    setSnapshot(createReviewSnapshot(items.map(item => ({ ...item, renameEstimate: estimates[item.photo.uri] })), gpsMode, {
+      zoneConfirmed: batchZoneConfirmed || isValidIanaZone(fallbackBatchZone),
+      mtimeEnabled,
+      renameEnabled,
+      allowMissingExif: nextAllowMissingExif,
+    }));
+  }
+  function choosePhotoZoneOccurrence(uri, epochMillis) {
+    const next = { ...zoneChoices, [uri]: epochMillis };
+    setZoneChoices(next);
+    if (snapshotRef.current) review({ zoneChoices: next });
+  }
+  function useEarlierOffsetForAllAmbiguous() {
+    if (!snapshot) return;
+    const next = { ...zoneChoices };
+    for (const file of snapshot.files) {
+      if (file.zoneStatus === 'ambiguous' && file.zoneCandidates?.length > 0) {
+        next[file.source.uri] = String(file.zoneCandidates[0].epochMillis);
+      }
+    }
+    setZoneChoices(next);
+    review({ zoneChoices: next });
+  }
+  function applyDeviceTimezoneNow() {
+    if (!deviceZone) return;
+    changeSiteZone(deviceZone);
+    setConfirmedZone(true);
+    setConfirmedZoneRevision(zoneBatchRevision);
+    if (snapshotRef.current) review({ siteZone: deviceZone });
   }
   async function checkStorage() {
     const requested = snapshot;
@@ -1373,7 +1437,7 @@ function App() {
         if (draftCancel.current || generation !== draftGeneration.current || snapshotRef.current !== requested) break;
         setDraftProgress({ current: index + 1, total: files.length });
         try {
-          const request = draftRequest(file, originalChecks[file.source.uri], history[file.source.uri]);
+          const request = draftRequest(file, originalChecks[file.source.uri], history[file.source.uri], { allowMissingExif });
           const result = await PhotoBrowser.prepareDraftReview(request);
           if (draftCancel.current || generation !== draftGeneration.current || snapshotRef.current !== requested) break;
           setDraftOutcomes(old => ({ ...old, [file.source.uri]: { result } }));
@@ -1595,7 +1659,7 @@ function App() {
         </details>}
         <label className="check"><input type="checkbox" checked={confirmedLocal} onChange={e => setConfirmedLocal(e.target.checked)}/> I have checked the imported local session times for this batch.</label>
         <div className="site-zone-controls">
-          <label>Batch site IANA timezone (optional)<input placeholder="Asia/Hong_Kong" value={siteZone} onChange={e => changeSiteZone(e.target.value)}/></label>
+          <label>Batch site IANA timezone (defaults to device timezone)<input placeholder={deviceZone || 'Asia/Hong_Kong'} value={siteZone} onChange={e => changeSiteZone(e.target.value)}/></label>
           <button type="button" disabled={!deviceZone} onClick={() => changeSiteZone(deviceZone)}>Use device timezone</button>
         </div>
         <label className="check"><input type="checkbox" checked={batchZoneConfirmed} disabled={!siteZone.trim()} onChange={e => { setConfirmedZone(e.target.checked); setConfirmedZoneRevision(e.target.checked ? zoneBatchRevision : null); }}/> I confirm this timezone applies to the selected photos and UTC sessions in this batch.</label>
@@ -1636,7 +1700,7 @@ function App() {
             {sessionClockOverrides[v.chosen] && <span>{v.override === null ? 'Check the batch and session camera clock errors.' : `Session camera clock error: ${v.override} s.`}</span>}
             {activeZoneResult?.status === 'unique' && <span>Site offset ({activeZone.zone}): {offsetLabel(activeZoneResult.candidates[0].offsetMinutes)}.</span>}
             {activeZoneResult?.status === 'gap' && <span>This wall time does not exist in the confirmed zone. Choose a valid time before editing.</span>}
-            {activeZoneResult?.status === 'ambiguous' && <label>Repeated wall time: choose an offset <select value={zoneChoices[photo.uri] || ''} onChange={e => setZoneChoices(old => ({ ...old, [photo.uri]: e.target.value }))}><option value="">Choose an occurrence</option>{activeZoneResult.candidates.map(candidate => <option key={candidate.epochMillis} value={String(candidate.epochMillis)}>{offsetLabel(candidate.offsetMinutes)}</option>)}</select></label>}
+            {activeZoneResult?.status === 'ambiguous' && <label>Repeated wall time: choose an offset <select value={zoneChoices[photo.uri] || ''} onChange={e => choosePhotoZoneOccurrence(photo.uri, e.target.value)}><option value="">Choose an occurrence</option>{activeZoneResult.candidates.map(candidate => <option key={candidate.epochMillis} value={String(candidate.epochMillis)}>{offsetLabel(candidate.offsetMinutes)}</option>)}</select></label>}
             {activeZoneResult?.status === 'invalid' && <span>Time or timezone could not be resolved.</span>}
             <details className="baseline-review"><summary>Review original camera time</summary>
               <p>The faint date is an example, not a time read from the photo. Use independent evidence to enter the original camera time. Matching file size and modification time is only a hint; this does not authorize editing.</p>
@@ -1659,7 +1723,28 @@ function App() {
         </section>;
       })()}</>}
     </section>
-    <section className="panel"><h2>Review changes</h2>{error && <p className="error" role="alert">{error}</p>}<p>Preview the planned edits first, then verify original photo access and prepare drafts below.</p><p>Android may hide existing EXIF GPS coordinates in the preview. Verified original access is required for backups and edits.</p><div className="form"><label>EXIF GPS policy<select value={gpsMode} onChange={e => setGpsMode(e.target.value)}><option value="replace">Replace EXIF GPS with session coordinates</option><option value="keep">Keep existing EXIF GPS</option></select></label><small>Replacement uses valid coordinates from the assigned session. Other location fields may still show earlier values.</small><label className="check"><input type="checkbox" checked={renameEnabled} disabled={selectionMode === 'files'} onChange={e => setRenameEnabled(e.target.checked)}/> Show estimated filenames in the preview only</label><small>Filename estimates require a folder scan.</small></div><div className="actions"><button className="primary review-cta" onClick={review} disabled={!photos.length || pairingIncomplete || rescanRequired.size > 0}>Preview changes &amp; continue</button>{snapshot && <><button onClick={recheck}>Recheck sources</button><button onClick={checkStorage}>Check storage</button></>}</div>{snapshot && <><p>{snapshot.files.length} photo(s) · {snapshot.files.filter(file => file.status === 'needs review').length} need review before preparing drafts</p><p>Known source size: {snapshot.knownBytes === null ? 'too large to total' : `${snapshot.knownBytes} bytes`}{snapshot.unknownSizes ? ` · ${snapshot.unknownSizes} size(s) unknown` : ''}. This is not a space-availability check; backups and staging will require additional space.</p><p>One backup of assigned photos: {bytesLabel(snapshot.backup.knownBytes)} of known source sizes{snapshot.backup.unknownSizes ? ` · ${snapshot.backup.unknownSizes} size(s) unknown` : ''}</p><DraftSpaceEstimate estimate={snapshot.draftSpace}/>{storageHints && <p>Currently available: primary shared storage {bytesLabel(storageHints.primaryAvailable)} · app storage {bytesLabel(storageHints.privateAvailable)}. These may share space, can change, and do not account for app quotas.</p>}<p>Size and modification time can reveal changes, but matching values do not prove a file is unchanged.</p><details className="review-details"><summary>Photo-by-photo details · {filteredReviewFiles.length} of {snapshot.files.length}</summary><div className="form"><label>Show photos<select value={reviewFilter} onChange={e => { setReviewPage(0); setReviewFilter(e.target.value); }}><option value="all">All photos</option><option value="assigned">Assigned</option><option value="unassigned">Unassigned</option><option value="missing-time">Missing capture time</option><option value="existing-gps">Readable EXIF GPS</option><option value="raw-companion">Possible ORF companion</option><option value="rename-collision">Filename collisions</option><option value="exif-description">EXIF description reported</option><option value="xmp-description">XMP description reported</option></select></label></div><p>{filteredReviewFiles.length} of {snapshot.files.length} match this filter</p><PageControls page={currentReviewPage} count={filteredReviewFiles.length} size={REVIEW_PAGE_SIZE} onChange={setReviewPage} label="Review pages"/><ul className="sessions">{visibleReviewFiles.map(file => <li key={file.source.uri}><div><strong>{file.source.name}</strong><span>Size: {file.source.size >= 0 ? `${file.source.size} bytes` : 'unknown'} · {file.companion}{file.companionName && ` (${file.companionName})`}</span><span>Camera: {[file.cameraMake, file.cameraModel].filter(Boolean).join(' ') || 'unknown'} · dimensions reported by metadata: {file.imageWidth && file.imageHeight ? `${file.imageWidth} × ${file.imageHeight}` : 'unknown'}</span><span>Source check: {rechecks[file.source.uri] || 'not checked'}</span><span>Current capture time: {file.currentTime || 'unknown'}{file.currentSubseconds ? `.${file.currentSubseconds}` : ''}</span><span>EXIF digitized time: {file.digitizedTime || 'unknown'} · EXIF modification time: {file.metadataModifiedTime || 'unknown'}</span><span>Reviewed original time: {file.originalTime || 'not supplied'} · {file.baselineSource}</span><span>Embedded baseline: {file.reportedBaseline || 'not available'}{file.reportedSubseconds ? `.${file.reportedSubseconds}` : ''} · original offset: {file.reportedOriginalOffset || 'unknown'} · {file.provenance}</span><span>Embedded original filename: {file.reportedOriginalFileName || 'unknown'} · first job: {file.reportedInitialJobId || 'unknown'} · latest job: {file.reportedLastAppliedJobId || 'unknown'}</span><span>Embedded latest timezone: {file.reportedLastAppliedZone || 'unknown'} · offset: {file.reportedLastAppliedOffset || 'unknown'} · review required</span><span>Estimate: {file.estimatedTime || 'unknown'} · baseline unverified</span><span>Assignment: {file.assignment || 'Unassigned'}</span><span>EXIF GPS: {gpsLabel(file.currentGps)} · {file.gpsAction === 'replace' ? `Replace with ${gpsLabel(file.proposedGps)}` : 'Keep existing'}</span><span>EXIF description: {file.exifDescriptionState === 'reported' ? file.exifDescription || '(empty)' : file.exifDescriptionState}</span><span>XMP x-default in readable packet: {file.xmpDescriptionState === 'reported' ? file.xmpDescription || '(empty)' : file.xmpDescriptionState}{file.xmpDescriptionAlternatives ? ` · ${file.xmpDescriptionAlternatives} language(s)` : ''}</span><span>Other XMP and IPTC descriptions are not fully checked</span><span>Session description: {file.status === 'unassigned' ? 'unchanged' : file.proposedDescription || 'none'}</span><span>Site timezone: {file.siteZone || 'not set'}{file.siteZone ? file.siteZoneConfirmed ? ' · confirmed' : ' · needs confirmation' : ''}</span><span>EXIF offset: {file.currentOffset || 'unknown'} → {file.offsetAction === 'keep' ? 'keep' : file.proposedOffset || 'unresolved'}</span>{renameEnabled && file.status !== 'unassigned' && <span>Filename estimate: {file.rename}</span>}{mtimeEnabled && file.status !== 'unassigned' && <span>File modification time estimate: {file.mtime}</span>}{file.renameCollisionCount > 0 && <span>Filename candidates already in use or reserved: {file.renameCollisionCount}</span>}{file.warnings.map(warning => <span key={warning}>{warning}</span>)}</div><span className="badge">{file.status === 'unassigned' ? 'Unassigned · unchanged' : 'Needs review'}</span></li>)}</ul></details></>}</section>
+    <section className="panel"><h2>Review changes</h2>{error && <p className="error" role="alert">{error}</p>}<p>Preview the planned edits first, then verify original photo access and prepare drafts below. Unset timezones default to your device timezone ({deviceZone || 'unavailable'}).</p><p>Android may hide existing EXIF GPS coordinates in the preview. Verified original access is required for backups and edits.</p><div className="form"><label>EXIF GPS policy<select value={gpsMode} onChange={e => setGpsMode(e.target.value)}><option value="replace">Replace EXIF GPS with session coordinates</option><option value="keep">Keep existing EXIF GPS</option></select></label><small>Replacement uses valid coordinates from the assigned session. Other location fields may still show earlier values.</small><label className="check"><input type="checkbox" checked={allowMissingExif} onChange={e => toggleAllowMissingExif(e.target.checked)}/> Allow missing EXIF data in original photos (use estimated or dive start time when capture time is missing and dismiss missing-EXIF warnings)</label><label className="check"><input type="checkbox" checked={renameEnabled} disabled={selectionMode === 'files'} onChange={e => setRenameEnabled(e.target.checked)}/> Show estimated filenames in the preview only</label><small>Filename estimates require a folder scan.</small></div><div className="actions"><button className="primary review-cta" onClick={() => review()} disabled={!photos.length || pairingIncomplete || rescanRequired.size > 0}>Preview changes &amp; continue</button>{snapshot && <><button onClick={recheck}>Recheck sources</button><button onClick={checkStorage}>Check storage</button></>}</div>{snapshot && (() => {
+      const assignedFiles = snapshot.files.filter(file => file.status !== 'unassigned');
+      const tzIssues = assignedFiles.filter(file => file.offsetAction === 'unresolved');
+      const ambiguousFiles = tzIssues.filter(file => file.zoneStatus === 'ambiguous' && file.zoneCandidates?.length > 0);
+      const missingExifFiles = !allowMissingExif ? assignedFiles.filter(file => file.missingExifCaptureTime) : [];
+      return <><p>{snapshot.files.length} photo(s) · {assignedFiles.length} assigned · timezone: <strong>{siteZone.trim() || deviceZone || 'not set'}</strong>{!siteZone.trim() && deviceZone ? ' (device default)' : ''}</p>
+        {tzIssues.length > 0 && <div className="issue-box" role="region" aria-label="Timezone issues">
+          <strong>{tzIssues.length} photo(s) need a timezone or repeated-time choice</strong>
+          <p>{ambiguousFiles.length > 0 ? 'Some capture times fall in a daylight-saving repeated hour. Choose an occurrence below, or pick the earlier offset for all.' : 'Enter a valid IANA timezone or use your device timezone below.'}</p>
+          <div className="actions">
+            {deviceZone && <button type="button" onClick={applyDeviceTimezoneNow}>Use device timezone ({deviceZone})</button>}
+            {ambiguousFiles.length > 0 && <button type="button" onClick={useEarlierOffsetForAllAmbiguous}>Use earlier offset for all ({ambiguousFiles.length})</button>}
+          </div>
+          {ambiguousFiles.length > 0 && <ul>{ambiguousFiles.map(file => <li key={file.source.uri}><span>{file.source.name} · {file.estimatedTime}</span><select aria-label={`Choose offset for ${file.source.name}`} value={zoneChoices[file.source.uri] || ''} onChange={e => choosePhotoZoneOccurrence(file.source.uri, e.target.value)}><option value="">Choose an occurrence</option>{file.zoneCandidates.map(c => <option key={c.epochMillis} value={String(c.epochMillis)}>{offsetLabel(c.offsetMinutes)}</option>)}</select></li>)}</ul>}
+        </div>}
+        {missingExifFiles.length > 0 && <div className="issue-box" role="region" aria-label="Missing EXIF data">
+          <strong>{missingExifFiles.length} assigned photo(s) are missing EXIF capture time</strong>
+          <p>Allow missing EXIF data to write estimated or dive-start timestamps and dismiss missing-EXIF warnings.</p>
+          <div className="actions"><button type="button" onClick={() => toggleAllowMissingExif(true)}>Allow missing EXIF &amp; dismiss warnings</button></div>
+        </div>}
+        <p>Known source size: {snapshot.knownBytes === null ? 'too large to total' : `${snapshot.knownBytes} bytes`}{snapshot.unknownSizes ? ` · ${snapshot.unknownSizes} size(s) unknown` : ''}. This is not a space-availability check; backups and staging will require additional space.</p><p>One backup of assigned photos: {bytesLabel(snapshot.backup.knownBytes)} of known source sizes{snapshot.backup.unknownSizes ? ` · ${snapshot.backup.unknownSizes} size(s) unknown` : ''}</p><DraftSpaceEstimate estimate={snapshot.draftSpace}/>{storageHints && <p>Currently available: primary shared storage {bytesLabel(storageHints.primaryAvailable)} · app storage {bytesLabel(storageHints.privateAvailable)}. These may share space, can change, and do not account for app quotas.</p>}<p>Size and modification time can reveal changes, but matching values do not prove a file is unchanged.</p><details className="review-details"><summary>Photo-by-photo details · {filteredReviewFiles.length} of {snapshot.files.length}</summary><div className="form"><label>Show photos<select value={reviewFilter} onChange={e => { setReviewPage(0); setReviewFilter(e.target.value); }}><option value="all">All photos</option><option value="assigned">Assigned</option><option value="unassigned">Unassigned</option><option value="missing-time">Missing capture time</option><option value="existing-gps">Readable EXIF GPS</option><option value="raw-companion">Possible ORF companion</option><option value="rename-collision">Filename collisions</option><option value="exif-description">EXIF description reported</option><option value="xmp-description">XMP description reported</option></select></label></div><p>{filteredReviewFiles.length} of {snapshot.files.length} match this filter</p><PageControls page={currentReviewPage} count={filteredReviewFiles.length} size={REVIEW_PAGE_SIZE} onChange={setReviewPage} label="Review pages"/><ul className="sessions">{visibleReviewFiles.map(file => <li key={file.source.uri}><div><strong>{file.source.name}</strong><span>Size: {file.source.size >= 0 ? `${file.source.size} bytes` : 'unknown'} · {file.companion}{file.companionName && ` (${file.companionName})`}</span><span>Camera: {[file.cameraMake, file.cameraModel].filter(Boolean).join(' ') || 'unknown'} · dimensions reported by metadata: {file.imageWidth && file.imageHeight ? `${file.imageWidth} × ${file.imageHeight}` : 'unknown'}</span><span>Source check: {rechecks[file.source.uri] || 'not checked'}</span><span>Current capture time: {file.currentTime || 'unknown'}{file.currentSubseconds ? `.${file.currentSubseconds}` : ''}</span><span>EXIF digitized time: {file.digitizedTime || 'unknown'} · EXIF modification time: {file.metadataModifiedTime || 'unknown'}</span><span>Reviewed original time: {file.originalTime || 'not supplied'} · {file.baselineSource}</span><span>Embedded baseline: {file.reportedBaseline || 'not available'}{file.reportedSubseconds ? `.${file.reportedSubseconds}` : ''} · original offset: {file.reportedOriginalOffset || 'unknown'} · {file.provenance}</span><span>Embedded original filename: {file.reportedOriginalFileName || 'unknown'} · first job: {file.reportedInitialJobId || 'unknown'} · latest job: {file.reportedLastAppliedJobId || 'unknown'}</span><span>Embedded latest timezone: {file.reportedLastAppliedZone || 'unknown'} · offset: {file.reportedLastAppliedOffset || 'unknown'} · review required</span><span>Estimate: {file.estimatedTime || 'unknown'} · baseline unverified</span><span>Assignment: {file.assignment || 'Unassigned'}</span><span>EXIF GPS: {gpsLabel(file.currentGps)} · {file.gpsAction === 'replace' ? `Replace with ${gpsLabel(file.proposedGps)}` : 'Keep existing'}</span><span>EXIF description: {file.exifDescriptionState === 'reported' ? file.exifDescription || '(empty)' : file.exifDescriptionState}</span><span>XMP x-default in readable packet: {file.xmpDescriptionState === 'reported' ? file.xmpDescription || '(empty)' : file.xmpDescriptionState}{file.xmpDescriptionAlternatives ? ` · ${file.xmpDescriptionAlternatives} language(s)` : ''}</span><span>Other XMP and IPTC descriptions are not fully checked</span><span>Session description: {file.status === 'unassigned' ? 'unchanged' : file.proposedDescription || 'none'}</span><span>Site timezone: {file.siteZone || 'not set'}{file.siteZone ? file.siteZoneConfirmed ? ' · confirmed' : ' · needs confirmation' : ''}</span><span>EXIF offset: {file.currentOffset || 'unknown'} → {file.offsetAction === 'keep' ? 'keep' : file.proposedOffset || 'unresolved'}</span>{renameEnabled && file.status !== 'unassigned' && <span>Filename estimate: {file.rename}</span>}{mtimeEnabled && file.status !== 'unassigned' && <span>File modification time estimate: {file.mtime}</span>}{file.renameCollisionCount > 0 && <span>Filename candidates already in use or reserved: {file.renameCollisionCount}</span>}{file.warnings.map(warning => <span key={warning}>{warning}</span>)}</div><span className="badge">{file.status === 'unassigned' ? 'Unassigned · unchanged' : 'Needs review'}</span></li>)}</ul></details></>;
+    })()}</section>
     {snapshot && <section className="panel"><h2>Original photo access</h2><p>Android may ask for access to photos and their location metadata. The check reads and fingerprints the original bytes of each photo in this review; it can take time, and does not change photos or refresh the EXIF GPS shown above. You can recheck fingerprints during this review to spot content changes. A match describes the bytes at the time of recheck; it is not a backup or permission to edit.</p><div className="actions"><button onClick={() => checkOriginals('initial')} disabled={checkingOriginal || rescanRequired.size > 0}>{checkingOriginal ? 'Checking original access…' : 'Check original photo access'}</button>{!checkingOriginal && Object.values(originalChecks).some(value => value.sha256) && <button onClick={() => checkOriginals('compare')} disabled={rescanRequired.size > 0}>Recheck fingerprints</button>}{checkingOriginal && <button onClick={cancelOriginals} disabled={cancellingOriginal}>{cancellingOriginal ? 'Stopping…' : 'Cancel check'}</button>}</div>{checkingOriginal && originalProgress && <p role="status">Checking photo {originalProgress.current} of {originalProgress.total}…</p>}{Object.keys(originalChecks).length > 0 && <PagedRows items={snapshot.files} label="Original photo access" render={file => <li key={file.source.uri}><div><strong>{file.source.name}</strong><span>{originalAccessLabel(originalChecks[file.source.uri]?.state)}</span>{originalComparisons[file.source.uri] && <span className={originalComparisons[file.source.uri] === 'matched' ? '' : 'error'}>{originalComparisonLabel(originalComparisons[file.source.uri])}</span>}{originalChecks[file.source.uri]?.sha256 && <details><summary>Initial SHA-256 fingerprint</summary><code className="hash-value">{originalChecks[file.source.uri].sha256}</code></details>}</div></li>}/>}</section>}
     {Capacitor.isNativePlatform() && <section className="panel">
       <h2>Private draft previews</h2>
@@ -1712,14 +1797,26 @@ function App() {
       })}</ul></>}</details>)}</section>}
       {draftProgress && <p role="status">{checkingAllDrafts ? 'Checking draft' : 'Preparing photo'} {draftProgress.current} of {draftProgress.total}…</p>}
       {draftMessage && <p role="status">{draftMessage}</p>}
-      {snapshot && draftOutcomeFiles.length > 0 && <PagedRows items={draftOutcomeFiles} label="Prepared draft results" render={file => {
-        const outcome = draftOutcomes[file.source.uri], result = outcome.result;
-        return <li key={file.source.uri}><div><strong>{file.source.name}</strong>
-          {outcome.error ? <span className="error">{outcome.error}</span> : <><span>{result.status === 'NO_CHANGE' ? 'No changes needed' : 'Draft prepared'} · {result.corrected} · {result.offset}</span>
-            <DraftDetails result={result}/>
-            {result.warnings?.map(warning => <span key={warning} className="error">May remove {warning} metadata</span>)}</>}
-        </div></li>;
-      }}/>}
+      {snapshot && draftOutcomeFiles.length > 0 && (() => {
+        const hasTzError = draftOutcomeFiles.some(file => /site timezone|repeated time/i.test(draftOutcomes[file.source.uri]?.error || ''));
+        const hasMissingExifError = !allowMissingExif && draftOutcomeFiles.some(file => /original capture time|Original capture tag is missing/i.test(draftOutcomes[file.source.uri]?.error || ''));
+        const hasAmbiguous = snapshot.files.some(file => file.zoneStatus === 'ambiguous' && file.zoneCandidates?.length > 0 && file.offsetAction === 'unresolved');
+        return <>{(hasTzError || hasMissingExifError) && <div className="issue-box" role="region" aria-label="Quick fixes for draft errors">
+          <strong>Quick fixes</strong>
+          <div className="actions">
+            {hasTzError && deviceZone && <button type="button" disabled={draftWorking} onClick={applyDeviceTimezoneNow}>Use device timezone ({deviceZone})</button>}
+            {hasTzError && hasAmbiguous && <button type="button" disabled={draftWorking} onClick={useEarlierOffsetForAllAmbiguous}>Use earlier offset for repeated times</button>}
+            {hasMissingExifError && <button type="button" disabled={draftWorking} onClick={() => toggleAllowMissingExif(true)}>Allow missing EXIF &amp; refresh preview</button>}
+          </div>
+        </div>}<PagedRows items={draftOutcomeFiles} label="Prepared draft results" render={file => {
+          const outcome = draftOutcomes[file.source.uri], result = outcome.result;
+          return <li key={file.source.uri}><div><strong>{file.source.name}</strong>
+            {outcome.error ? <span className="error">{outcome.error}</span> : <><span>{result.status === 'NO_CHANGE' ? 'No changes needed' : 'Draft prepared'} · {result.corrected} · {result.offset}</span>
+              <DraftDetails result={result}/>
+              {result.warnings?.map(warning => <span key={warning} className="error">May remove {warning} metadata</span>)}</>}
+          </div></li>;
+        }}/></>;
+      })()}
       {draftItems.length > 0 && <><p>Saved private drafts and incomplete preparations</p><p>Known private draft files: {bytesLabel(sumKnownBytes(draftItems, 'bytes'))} · Original backup files: {bytesLabel(sumKnownBytes(draftItems.filter(item => item.hasBackupFile), 'backupBytes'))}. These are file sizes, not all app storage; an inventory does not verify that a backup can be restored.</p><p>Backups stay in the app until you remove them. Removing the app also removes its backups.</p>{(checkableDrafts.length > 1 || checkedDraftIds.length > 0) && <div className="actions" aria-label="Batch draft selection">{checkableDrafts.length > 1 && <button type="button" disabled={draftWorking} onClick={checkAllSavedDrafts}>Check all saved drafts ({checkableDrafts.length})</button>}{checkingAllDrafts && draftProgress && <button type="button" onClick={cancelDrafts}>Stop checking</button>}{checkedDraftIds.length > 0 && <button type="button" disabled={draftWorking || checkedDraftIds.slice(0, 256).every(id => batchSelection.includes(id))} onClick={() => { setBatchReview(null); setBatchSelection(checkedDraftIds.slice(0, 256)); }}>{checkedDraftIds.length > 256 ? 'Select first 256 checked' : `Select all checked (${checkedDraftIds.length})`}</button>}{batchSelection.length > 0 && <button type="button" disabled={draftWorking} onClick={() => { setBatchReview(null); setBatchSelection([]); }}>Clear selection ({batchSelection.length})</button>}</div>}<PagedRows items={draftItems} label="Saved private drafts" render={item => {
         const checked = draftReopened[item.reviewId];
         return <li key={item.reviewId}><div><strong>{item.name || `Draft ${item.reviewId.slice(0, 8)}`}</strong>

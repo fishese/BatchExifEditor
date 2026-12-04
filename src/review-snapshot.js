@@ -54,8 +54,11 @@ export function createReviewSnapshot(items, gpsMode, options = {}) {
       currentOffset: photo.exifOffset ?? null,
       siteZone: assigned && siteZone ? siteZone : null,
       siteZoneConfirmed: assigned && Boolean(zoneConfirmed ?? options.zoneConfirmed),
+      zoneStatus: assigned && siteZone ? (zoneResolution?.status ?? 'unresolved') : null,
+      zoneCandidates: assigned ? candidates.map(c => ({ epochMillis: c.epochMillis, offsetMinutes: c.offsetMinutes })) : [],
       proposedOffset: offsetText,
       offsetAction: assigned ? (offsetText === null ? 'unresolved' : 'estimate') : 'keep',
+      missingExifCaptureTime: !photo.captureTime && photo.provenance !== 'detected',
       estimatedTime: corrected ?? null,
       originalTime: baseline ?? null,
       baselineSource: baseline ? 'user-confirmed for review' : 'unverified',
@@ -85,8 +88,10 @@ export function createReviewSnapshot(items, gpsMode, options = {}) {
       mtime,
       status: assigned ? 'needs review' : 'unassigned',
       warnings: assigned ? [
-        'Photo provenance and original baseline are unverified',
-        'Duplicate metadata and write fidelity are unverified',
+        ...(!options.allowMissingExif ? [
+          'Photo provenance and original baseline are unverified',
+          'Duplicate metadata and write fidelity are unverified',
+        ] : []),
         ...(clockOverride ? [clockOverride.seconds === null ? 'Check the batch and session camera clock errors before preparing this photo' :
           `Session camera clock error: ${clockOverride.seconds} s${clockOverride.seconds !== clockOverride.batchSeconds ? ` (batch: ${clockOverride.batchSeconds} s)` : ''}`] : []),
         ...(photo.gpsWarning ? [photo.gpsWarning] : []),
@@ -97,7 +102,7 @@ export function createReviewSnapshot(items, gpsMode, options = {}) {
         ...(photo.exifDescription && session.description ? ['An EXIF description exists; reconcile description fields before any edit'] : []),
         ...(['reported', 'no default text', 'needs review', 'unreadable'].includes(photo.xmpDescriptionState) && session.description ? ['XMP descriptions require reconciliation before any edit'] : []),
         ...(estimatedTimes.get(timeKeys[index]) > 1 ? ['Multiple assigned photos have this estimated capture time; filenames must remain unique'] : []),
-        ...(photo.exifOffset && offsetText === null ? ['Existing EXIF offset requires an explicit preserve, clear, or skip decision'] : []),
+        ...(!options.allowMissingExif && photo.exifOffset && offsetText === null ? ['Existing EXIF offset requires an explicit preserve, clear, or skip decision'] : []),
       ] : ['Unassigned photo: no changes planned', ...(photo.gpsWarning ? [photo.gpsWarning] : [])],
     };
   });

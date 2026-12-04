@@ -37,3 +37,16 @@ test('draft request uses the embedded baseline for previously edited photos', ()
     reportedBaseline: '2024:01:01 09:00:00', reportedSubseconds: '123' };
   assert.equal(draftRequest(previous, checked).original, '2024:01:01 09:00:00');
 });
+
+test('draft request allows missing original EXIF capture time only when explicitly enabled', () => {
+  const missingExif = { ...file, currentTime: null, currentSubseconds: null, estimatedTime: '2026-02-23T08:59:50' };
+  assert.throws(() => draftRequest(missingExif, checked), /valid original capture time/);
+  const allowed = draftRequest(missingExif, checked, null, { allowMissingExif: true });
+  assert.equal(allowed.original, '2026:02:23 08:59:50');
+  assert.equal(allowed.expectedCorrected, '2026:02:23 08:59:50');
+  assert.equal(allowed.cameraErrorSeconds, 0);
+  assert.equal(allowed.subseconds, null);
+  assert.equal(allowed.allowMissingExif, true);
+  // Malformed EXIF capture time still fails even when allowMissingExif is enabled.
+  assert.throws(() => draftRequest({ ...missingExif, currentTime: 'not-a-date' }, checked, null, { allowMissingExif: true }));
+});

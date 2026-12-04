@@ -11,8 +11,26 @@ export function getDeviceTimeZone(readZone = () => Intl.DateTimeFormat().resolve
 }
 
 export function initialSiteZone(deviceZone, readSavedZone = () => localStorage.getItem('pme.preferredZone')) {
-  try { return readSavedZone() ?? deviceZone; }
-  catch { return ''; }
+  try {
+    const saved = readSavedZone();
+    return typeof saved === 'string' && saved.trim() ? saved.trim() : (deviceZone || '');
+  }
+  catch { return deviceZone || ''; }
+}
+
+export function resolveWallTimeForPreview(wallTime, zone) {
+  if (!wallTime || !zone) return null;
+  try {
+    const resolved = resolveWallTime(wallTime, zone);
+    return {
+      status: resolved.status,
+      candidates: resolved.candidates.map(c => ({ epochMillis: c.instantMs, offsetMinutes: c.offsetMinutes })),
+      zone,
+      wallTime,
+    };
+  } catch {
+    return { status: 'invalid', candidates: [], zone, wallTime };
+  }
 }
 
 // Return all possible instants, rather than silently selecting either side of

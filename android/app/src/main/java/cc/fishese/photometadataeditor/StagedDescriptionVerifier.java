@@ -75,6 +75,9 @@ final class StagedDescriptionVerifier {
         return verify(privateDirectory, original, staged, desired, captureTime, gps, null, provenance);
     }
     static Result verify(Path privateDirectory, Path original, Path staged, String desired, CaptureTimePlan captureTime, GpsDraft gps, FirstEditProvenance previous, FirstEditProvenance provenance) throws InterruptedException {
+        return verify(privateDirectory, original, staged, desired, captureTime, gps, previous, provenance, false);
+    }
+    static Result verify(Path privateDirectory, Path original, Path staged, String desired, CaptureTimePlan captureTime, GpsDraft gps, FirstEditProvenance previous, FirstEditProvenance provenance, boolean allowMissingExif) throws InterruptedException {
         if (privateDirectory == null || original == null || staged == null) throw new IllegalArgumentException("Missing verification input");
         if ((provenance != null && captureTime == null) || previous != null && provenance == null) throw new IllegalArgumentException("Provenance needs a capture plan");
         String step = "private copies";
@@ -100,9 +103,10 @@ final class StagedDescriptionVerifier {
             java.util.List<String> unexpected = new java.util.ArrayList<>(changes.unexpected);
             if (captureTime != null) {
                 step = "capture time";
-                if (!old.exif.tags.containsKey("EXIF:9003") || !current.exif.tags.containsKey("EXIF:9003") || !current.exif.tags.containsKey("EXIF:9011")) return new Result(Status.REQUIRES_REVIEW, "Capture tags missing");
+                boolean missingOriginalCapture = !old.exif.tags.containsKey("EXIF:9003");
+                if ((missingOriginalCapture && !allowMissingExif) || !current.exif.tags.containsKey("EXIF:9003") || !current.exif.tags.containsKey("EXIF:9011")) return new Result(Status.REQUIRES_REVIEW, "Capture tags missing");
                 try (InputStream beforeInput = open(before); InputStream afterInput = open(after)) {
-                    boolean digitized = CaptureTimeDraft.verify(new ExifInterface(beforeInput), new ExifInterface(afterInput), old.exif, current.exif, old.xmp, current.xmp, captureTime, previous, provenance != null);
+                    boolean digitized = CaptureTimeDraft.verify(new ExifInterface(beforeInput), new ExifInterface(afterInput), old.exif, current.exif, old.xmp, current.xmp, captureTime, previous, provenance != null, allowMissingExif);
                     if (digitized) {
                         unexpected.remove("EXIF:9004");
                         unexpected.remove("EXIF:9012");
@@ -110,6 +114,8 @@ final class StagedDescriptionVerifier {
                 }
                 unexpected.remove("EXIF:9003");
                 unexpected.remove("EXIF:9011");
+                if (allowMissingExif && !old.exif.tags.containsKey("IFD0:8769") && current.exif.tags.containsKey("IFD0:8769")) unexpected.remove("IFD0:8769");
+                if (allowMissingExif && !old.exif.tags.containsKey("EXIF:9000") && current.exif.tags.containsKey("EXIF:9000")) unexpected.remove("EXIF:9000");
             }
             if (gps != null) {
                 step = "GPS";

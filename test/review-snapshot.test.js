@@ -202,3 +202,15 @@ test('snapshot identifies equivalent fractional capture times without merging ne
   assert.deepEqual(snapshot.files.map(hasDuplicateWarning), [true, true, false, false, false, false, false]);
 });
 
+test('snapshot suppresses generic missing-EXIF/unverified baseline warnings when allowMissingExif is enabled', () => {
+  const photo = { uri: 'a', name: 'no-exif.jpg', size: 100, modified: 1, companion: 'none found', exifOffset: '+08:00' };
+  const session = { description: 'Dive 1' };
+  const strict = createReviewSnapshot([{ photo, session, corrected: '2025-07-14T09:00:00' }], 'keep').files[0];
+  assert.equal(strict.missingExifCaptureTime, true);
+  assert.ok(strict.warnings.some(w => w.includes('Photo provenance and original baseline are unverified')));
+  assert.ok(strict.warnings.some(w => w.includes('Existing EXIF offset requires')));
+  const relaxed = createReviewSnapshot([{ photo, session, corrected: '2025-07-14T09:00:00' }], 'keep', { allowMissingExif: true }).files[0];
+  assert.equal(relaxed.missingExifCaptureTime, true);
+  assert.equal(relaxed.warnings.length, 0);
+});
+

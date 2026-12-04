@@ -68,6 +68,10 @@ final class DescriptionStagePreparation {
     }
     StagedDescriptionVerifier.Result prepare(BackupPlanStore.Plan plan, String desired, CaptureTimePlan captureTime,
                                              GpsDraft gps, String jobId, DraftPreparationCheck held) throws Exception {
+        return prepare(plan, desired, captureTime, gps, jobId, held, false);
+    }
+    StagedDescriptionVerifier.Result prepare(BackupPlanStore.Plan plan, String desired, CaptureTimePlan captureTime,
+                                             GpsDraft gps, String jobId, DraftPreparationCheck held, boolean allowMissingExif) throws Exception {
         if (plan == null) throw new IllegalArgumentException("Missing stage input");
         if (jobId != null && (captureTime == null || !jobId.matches("[a-f0-9]{32}"))) throw new IllegalArgumentException("Provenance needs a capture plan and valid job ID");
         if (checkpoints.inspect(plan) != BackupCheckpointStore.Inspection.MATCHING_CHECKPOINT) throw new IOException("Backup requires review");
@@ -87,11 +91,11 @@ final class DescriptionStagePreparation {
         boolean digitized = false;
         PriorEditProvenance prior = null;
         if (captureTime != null) {
-            if (!originalTags.tags.containsKey("EXIF:9003")) throw new IOException("Original capture tag is missing");
+            if (!allowMissingExif && !originalTags.tags.containsKey("EXIF:9003")) throw new IOException("Original capture tag is missing");
             if (jobId != null && !XmpDescriptionDraft.readProvenance(packet).isEmpty()) {
                 prior = PriorEditProvenance.inspect(editor, originalTags, packet, captureTime);
                 digitized = prior.digitized;
-            } else digitized = CaptureTimeDraft.checkOriginal(editor, originalTags, packet, captureTime);
+            } else digitized = CaptureTimeDraft.checkOriginal(editor, originalTags, packet, captureTime, allowMissingExif);
         }
         XmpDescriptionDraft.Result draft = XmpDescriptionDraft.draft(packet, true, desired);
         boolean timeChanged = captureTime != null && (!captureTime.corrected.equals(editor.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
@@ -132,7 +136,7 @@ final class DescriptionStagePreparation {
         }
         if (!VerifiedBackupStore.digest(reference, plan.size).equals(plan.sha256)) throw new IOException("Reference copy changed");
         FirstEditProvenance previous = prior == null ? null : prior.previous;
-        StagedDescriptionVerifier.Result result = StagedDescriptionVerifier.verify(directory, reference, staged, desired, captureTime, gps, previous, provenance);
+        StagedDescriptionVerifier.Result result = StagedDescriptionVerifier.verify(directory, reference, staged, desired, captureTime, gps, previous, provenance, allowMissingExif);
         // Dimension normalization and a missing interoperability pointer can
         // appear as unexpected changes. Verify the preservation candidate before publication.
         if (result.status == StagedDescriptionVerifier.Status.MATCHES_DRAFT_WITH_WARNINGS
@@ -144,14 +148,14 @@ final class DescriptionStagePreparation {
             catch (java.nio.file.FileAlreadyExistsException collision) { throw collision; }
             catch (IOException unsupported) { /* Keep the verified draft and its explicit warnings. */ }
             if (candidate != null) {
-                StagedDescriptionVerifier.Result preserved = StagedDescriptionVerifier.verify(directory, reference, candidate, desired, captureTime, gps, previous, provenance);
+                StagedDescriptionVerifier.Result preserved = StagedDescriptionVerifier.verify(directory, reference, candidate, desired, captureTime, gps, previous, provenance, allowMissingExif);
                 boolean improved = (preserved.status == StagedDescriptionVerifier.Status.MATCHES_DRAFT || preserved.status == StagedDescriptionVerifier.Status.MATCHES_DRAFT_WITH_WARNINGS)
                     && result.warnings.containsAll(preserved.warnings)
                     && (result.status == StagedDescriptionVerifier.Status.REQUIRES_REVIEW || preserved.warnings.size() < result.warnings.size());
                 held.check();
                 if (improved) {
                     Files.move(candidate, staged, java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                    result = StagedDescriptionVerifier.verify(directory, reference, staged, desired, captureTime, gps, previous, provenance);
+                    result = StagedDescriptionVerifier.verify(directory, reference, staged, desired, captureTime, gps, previous, provenance, allowMissingExif);
                     if (!java.util.Objects.equals(result.verifiedSha256, preserved.verifiedSha256) || result.verifiedSize != preserved.verifiedSize)
                         throw new IOException("Preserved draft changed during publication");
                 } else Files.delete(candidate);

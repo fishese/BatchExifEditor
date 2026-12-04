@@ -7,6 +7,15 @@ import java.util.Objects;
 /** Narrow first-edit time check for private drafts; provenance is not written. */
 final class CaptureTimeDraft {
     static boolean checkOriginal(ExifInterface original, ExifTagInventory.Inventory tags, String xmp, CaptureTimePlan plan) throws Exception {
+        return checkOriginal(original, tags, xmp, plan, false);
+    }
+
+    static boolean checkOriginal(ExifInterface original, ExifTagInventory.Inventory tags, String xmp, CaptureTimePlan plan, boolean allowMissingExif) throws Exception {
+        if (!tags.tags.containsKey("EXIF:9003")) {
+            if (!allowMissingExif) throw new IOException("Original capture time changed");
+            XmpDescriptionDraft.requireNoAlternateCaptureTime(xmp);
+            return false;
+        }
         if (!plan.original.equals(original.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
             || !Objects.equals(plan.subseconds, original.getAttribute(ExifInterface.TAG_SUBSEC_TIME_ORIGINAL)))
             throw new IOException("Original capture time changed");
@@ -27,8 +36,12 @@ final class CaptureTimeDraft {
     }
 
     static boolean verify(ExifInterface original, ExifInterface staged, ExifTagInventory.Inventory originalTags, ExifTagInventory.Inventory stagedTags, String originalXmp, String stagedXmp, CaptureTimePlan plan, FirstEditProvenance previous, boolean allowProvenance) throws Exception {
+        return verify(original, staged, originalTags, stagedTags, originalXmp, stagedXmp, plan, previous, allowProvenance, false);
+    }
+
+    static boolean verify(ExifInterface original, ExifInterface staged, ExifTagInventory.Inventory originalTags, ExifTagInventory.Inventory stagedTags, String originalXmp, String stagedXmp, CaptureTimePlan plan, FirstEditProvenance previous, boolean allowProvenance, boolean allowMissingExif) throws Exception {
         boolean digitized;
-        if (previous == null) digitized = checkOriginal(original, originalTags, originalXmp, plan);
+        if (previous == null) digitized = checkOriginal(original, originalTags, originalXmp, plan, allowMissingExif);
         else {
             PriorEditProvenance prior = PriorEditProvenance.inspect(original, originalTags, originalXmp, plan);
             if (!prior.previous.values.equals(previous.values)) throw new IOException("Prior provenance changed");

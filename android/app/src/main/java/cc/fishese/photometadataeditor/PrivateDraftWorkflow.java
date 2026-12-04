@@ -45,6 +45,10 @@ final class PrivateDraftWorkflow {
     }
     PreparedDraftReview prepare(BackupPlanStore.Plan plan, OriginalBackupPreparer.Source source, CaptureTimePlan time,
                                 GpsDraft gps, String description, String jobId, long availableBytes) throws Exception {
+        return prepare(plan, source, time, gps, description, jobId, availableBytes, false);
+    }
+    PreparedDraftReview prepare(BackupPlanStore.Plan plan, OriginalBackupPreparer.Source source, CaptureTimePlan time,
+                                GpsDraft gps, String description, String jobId, long availableBytes, boolean allowMissingExif) throws Exception {
         if (plan == null || source == null || time == null || jobId == null)
             throw new IllegalArgumentException("Missing draft input");
         if (availableBytes < requiredBytes(plan.size)) throw new IOException("Not enough private storage for backup and draft");
@@ -57,7 +61,7 @@ final class PrivateDraftWorkflow {
             checkName(plan, source);
             backups.prepare(plan, source, held);
             held.check();
-            PreparedDraftReview review = PreparedDraftReview.prepare(stages, checkpoints, stageDirectory, plan, time, gps, description, jobId, held);
+            PreparedDraftReview review = PreparedDraftReview.prepare(stages, checkpoints, stageDirectory, plan, time, gps, description, jobId, held, allowMissingExif);
             verifySource(plan, source, held);
             reviews.create(review, held);
             return reopenWithinOperation(operation, photo, source);

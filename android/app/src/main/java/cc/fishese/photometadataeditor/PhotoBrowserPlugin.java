@@ -176,7 +176,8 @@ public final class PhotoBrowserPlugin extends Plugin {
                     MediaStoreOriginalSource originalSource = new MediaStoreOriginalSource(getContext(), Uri.parse(raw));
                     Path root = getContext().getFilesDir().toPath().resolve("private-draft-reviews");
                     long available = new android.os.StatFs(getContext().getFilesDir().getAbsolutePath()).getAvailableBytes();
-                    PreparedDraftReview review = new PrivateDraftWorkflow(root).prepare(source, originalSource, time, gps, description, jobId, available);
+                    boolean allowMissingExif = Boolean.TRUE.equals(call.getBoolean("allowMissingExif"));
+                    PreparedDraftReview review = new PrivateDraftWorkflow(root).prepare(source, originalSource, time, gps, description, jobId, available, allowMissingExif);
                     if (Thread.currentThread().isInterrupted()) throw new InterruptedException("Draft preparation cancelled");
                     JSObject response = draftResponse(review); releaseDraftThread(); call.resolve(response);
                 } catch (InterruptedException e) { releaseDraftThread(); call.reject("Draft preparation cancelled"); }

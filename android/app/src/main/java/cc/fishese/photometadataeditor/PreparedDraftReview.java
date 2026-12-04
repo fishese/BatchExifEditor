@@ -62,10 +62,15 @@ final class PreparedDraftReview {
     static PreparedDraftReview prepare(DescriptionStagePreparation staging, BackupCheckpointStore checkpoints,
                                        Path directory, BackupPlanStore.Plan source, CaptureTimePlan time,
                                        GpsDraft gps, String description, String jobId, DraftPreparationCheck held) throws Exception {
+        return prepare(staging, checkpoints, directory, source, time, gps, description, jobId, held, false);
+    }
+    static PreparedDraftReview prepare(DescriptionStagePreparation staging, BackupCheckpointStore checkpoints,
+                                       Path directory, BackupPlanStore.Plan source, CaptureTimePlan time,
+                                       GpsDraft gps, String description, String jobId, DraftPreparationCheck held, boolean allowMissingExif) throws Exception {
         if (staging == null || checkpoints == null || directory == null || source == null || time == null || jobId == null)
             throw new IllegalArgumentException("Missing review inputs");
         if (!staging.usesDirectory(directory)) throw new IllegalArgumentException("Review directory does not match staging");
-        StagedDescriptionVerifier.Result result = staging.prepare(source, description, time, gps, jobId, held);
+        StagedDescriptionVerifier.Result result = staging.prepare(source, description, time, gps, jobId, held, allowMissingExif);
         if (result.status == StagedDescriptionVerifier.Status.REQUIRES_REVIEW || result.verifiedSha256 == null) throw new IOException("Draft requires review: " + result.reason);
         Path staged = directory.resolve(source.id + ".description.jpg");
         if (!Files.isRegularFile(staged, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Staged draft unavailable");

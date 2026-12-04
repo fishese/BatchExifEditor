@@ -212,7 +212,9 @@ final class CommittedHistoryStore {
             ExifInterface exif = new ExifInterface(input);
             provenance = ProvenanceReader.inspect(XmpDescriptionReader.decode(exif.getAttributeBytes(ExifInterface.TAG_XMP)));
         }
-        if (!"detected".equals(provenance.state) || provenance.baseline == null || !provenance.baseline.substring(0, 19).equals(review.time.original)
+        boolean missingOriginalBaseline = provenance.baseline == null && review.time.subseconds == null;
+        if (!"detected".equals(provenance.state)
+            || (!missingOriginalBaseline && (provenance.baseline == null || !provenance.baseline.substring(0, 19).equals(review.time.original)))
             || !Objects.equals(provenance.subseconds, review.time.subseconds)) throw new IOException("Committed baseline needs review");
         Entry entry = new Entry(review.source.id, SafePhotoWriter.confirmationToken(review), coded, review.time.original, review.time.subseconds,
             provenance.originalFileName, provenance.initialJobId, provenance.originalOffset);
