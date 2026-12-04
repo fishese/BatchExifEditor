@@ -29,6 +29,24 @@ const attemptLabels = new Map([
   ['NEEDS_RECOVERY', 'The last attempt stopped and a photo needs its write record checked.'],
 ]);
 
+export function formatApplyConfirmation(items, { autoCleanupBackup = false } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const warningCount = list.reduce((total, item) => total + (item.warnings?.length || 0), 0);
+  const completedCount = list.filter(item => item.batchState === 'COMMITTED' || item.batchState === 'NO_CHANGE').length;
+  const gpsReplacing = list.some(item => item.gpsAction === 'replace' && item.batchState !== 'COMMITTED' && item.batchState !== 'NO_CHANGE' && item.status !== 'NO_CHANGE');
+  const lines = [`Apply reviewed edits to ${list.length} photo(s)?`, ''];
+  if (warningCount) lines.push(`• ${warningCount} metadata warning(s) in this review.`);
+  if (completedCount) lines.push(`• ${completedCount} photo(s) already completed (will be rechecked).`);
+  if (gpsReplacing) lines.push('• EXIF GPS updates may leave older values in other location tags.');
+  lines.push('• Filenames stay unchanged (JPEG & ORF).');
+  lines.push('• File modified times may update on save (no mtime fix).');
+  lines.push('• Completed photos stay edited if a later photo fails.');
+  lines.push(autoCleanupBackup
+    ? '• Backups are removed after each verified edit (cannot restore).'
+    : '• Backups stay in this app until removed.');
+  return lines.join('\n');
+}
+
 export function batchAttemptReasonText(reason) {
   return reasons.get(reason) || '';
 }

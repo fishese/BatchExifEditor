@@ -23,7 +23,7 @@ import { assignedCaptureTime, lockChangedSessionClockSources, restoreSessionCloc
 import { getDeviceTimeZone, initialSiteZone, resolveWallTimeForPreview } from '../src/timezone.js';
 import { draftRequest } from '../src/draft-request.js';
 import { draftInventorySnapshot, runDraftOperation, timestampEvidenceWarning } from '../src/draft-inventory.js';
-import { batchAttemptReasonText, canReviewSavedBatch, describeSavedAttempt, preflightStopText, validateBatchResult } from '../src/batch-attempt.js';
+import { batchAttemptReasonText, canReviewSavedBatch, describeSavedAttempt, formatApplyConfirmation, preflightStopText, validateBatchResult } from '../src/batch-attempt.js';
 import { acknowledgeSourceRescan, checkSourceMutationCanStart, createSourceMutation, observeSourceMutation, persistSelectionWithMutationLocks, readSourceMutation, sourceMutationUris, withSourceMutation } from '../src/source-mutations.js';
 import { applyWorkspaceToLoadedPhotos, readWorkspaces, removeWorkspace, upsertWorkspace, workspaceProtectedFolderUris, workspaceProtectedPhotoUris, writeWorkspaces } from '../src/workspace-presets.js';
 import { PhotoAssignmentDrag } from './photo-assignment-drag.jsx';
@@ -1413,16 +1413,7 @@ function App() {
   async function applyReviewedBatch() {
     const reviewed = batchReview;
     if (!writeAvailable || !reviewed || draftOperationBusy() || !Capacitor.isNativePlatform()) return;
-    const warningCount = reviewed.items.reduce((total, item) => total + (item.warnings?.length || 0), 0);
-    const completedCount = reviewed.items.filter(item => item.batchState === 'COMMITTED' || item.batchState === 'NO_CHANGE').length;
-    const warningText = warningCount ? ` ${warningCount} metadata warning(s) are shown in this review.` : '';
-    const completedText = completedCount ? ` ${completedCount} photo(s) were already completed and will be checked again.` : '';
-    const gpsText = reviewed.items.some(item => item.gpsAction === 'replace' && item.batchState !== 'COMMITTED' && item.batchState !== 'NO_CHANGE' && item.status !== 'NO_CHANGE')
-      ? ' EXIF GPS replacement can leave earlier values in other location fields.' : '';
-    const backupText = autoCleanupBackup
-      ? ' Original backups will be removed automatically after each verified edit, so those photos cannot be restored from this app.'
-      : ' Backups stay in this app until removed or the app is uninstalled.';
-    const message = `Apply the reviewed edits to ${reviewed.items.length} photo(s)?${warningText}${completedText}${gpsText} JPEG and ORF filenames will stay the same. No file modification-time correction is planned. Android may update the JPEG file modification time when saving. Photos already completed stay edited if a later photo fails.${backupText}`;
+    const message = formatApplyConfirmation(reviewed.items, { autoCleanupBackup });
     if (!window.confirm(message)) return;
     ownBatchAwait.current = true; draftRunning.current = true; batchWritingRef.current = true;
     setDraftWorking(true); setBatchWriting(true); setBatchStopping(false); setBatchProgress(0); setBatchTotal(reviewed.items.length); setBatchResult(null); setBatchHistory(null); setDraftMessage('');

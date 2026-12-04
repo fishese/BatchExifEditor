@@ -57,12 +57,12 @@ socket.onmessage = event => {
     dialogCount++;
     const restoring = restorePhase ? dialogCount <= fixtureNames.length : !rescanPhase && dialogCount === 3;
     const applying = (!rescanPhase || rescanPhase === 'apply') && dialogCount < 3;
-    if (!(restoring && text.includes('Restore the saved original')) && !(applying && text.includes('Apply the reviewed edits')))
+    if (!(restoring && text.includes('Restore the saved original')) && !(applying && text.includes('Apply reviewed edits')))
       throw new Error('Unexpected confirmation');
-    if (applying && !['JPEG and ORF filenames will stay the same', 'No file modification-time correction is planned',
-      'Android may update the JPEG file modification time when saving'].every(part => text.includes(part)))
+    if (applying && !['Filenames stay unchanged (JPEG & ORF)',
+      'File modified times may update on save (no mtime fix)'].every(part => text.includes(part)))
       throw new Error('Apply confirmation must explain filenames and file modification time');
-    if (secondFixture && applying && !text.includes('Apply the reviewed edits to 2 photo(s)?'))
+    if (secondFixture && applying && !text.includes('Apply reviewed edits to 2 photo(s)?'))
       throw new Error('Expected one batch confirmation for both synthetic photos');
     if (secondFixture && restoring && !text.includes(`Restore the saved original for ${fixtureNames[dialogCount - 1]}?`))
       throw new Error('Restore confirmation did not name the expected synthetic photo');

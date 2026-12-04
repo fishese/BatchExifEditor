@@ -36,6 +36,25 @@ final class PrivateDraftWorkflow {
         committedHistory = new CommittedHistoryStore(root, reviews, journals, backupStore);
     }
 
+    PrivateDraftWorkflow(Path root, BackupPlanStore plans, VerifiedBackupStore backupStore,
+                         BackupCheckpointStore checkpoints, DraftReviewStore reviews,
+                         EditJournalStore journals, CommittedHistoryStore committedHistory) throws IOException {
+        if (root == null || plans == null || backupStore == null || checkpoints == null
+            || reviews == null || journals == null || committedHistory == null)
+            throw new IllegalArgumentException("Missing private storage");
+        if (!Files.isDirectory(root, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Invalid private storage");
+        this.root = root;
+        this.plans = plans;
+        this.backupStore = backupStore;
+        this.checkpoints = checkpoints;
+        this.backups = new BackupWorkflow(new OriginalBackupPreparer(new BackupPreparation(plans, backupStore)), checkpoints);
+        this.stageDirectory = root.resolve("stages");
+        this.stages = new DescriptionStagePreparation(stageDirectory, backupStore, checkpoints);
+        this.reviews = reviews;
+        this.journals = journals;
+        this.committedHistory = committedHistory;
+    }
+
     private static void checkName(BackupPlanStore.Plan plan, OriginalBackupPreparer.Source source) throws Exception {
         if (!plan.sourceName.equals(source.name())) throw new IOException("Photo name changed or unavailable");
     }

@@ -42,6 +42,38 @@ public final class AndroidBatchPreviewInstrumentedTest {
         public UpdateSession openForUpdate() { throw new AssertionError("Preview cannot open a replacement session"); }
     }
 
+    private static final class MutableMemorySource implements MutablePhotoSource {
+        private byte[] bytes;
+        MutableMemorySource(byte[] bytes) { this.bytes = bytes.clone(); }
+        public String uri() { return "content://example/batch-preview"; }
+        public String name() { return "synthetic.jpg"; }
+        public OriginalBackupPreparer.Hints hints() { return new OriginalBackupPreparer.Hints(bytes.length, 42); }
+        public OriginalBackupPreparer.Opened openOriginal() {
+            byte[] snapshot = bytes.clone();
+            ByteArrayInputStream input = new ByteArrayInputStream(snapshot);
+            return new OriginalBackupPreparer.Opened() {
+                public long size() { return snapshot.length; }
+                public InputStream stream() { return input; }
+                public void close() throws IOException { input.close(); }
+            };
+        }
+        public UpdateSession openForUpdate() {
+            return new UpdateSession() {
+                public long size() { return bytes.length; }
+                public InputStream openRead() { return new ByteArrayInputStream(bytes.clone()); }
+                public OutputStream openTruncated() {
+                    bytes = new byte[0];
+                    return new java.io.ByteArrayOutputStream() {
+                        @Override public void flush() { bytes = toByteArray(); }
+                        @Override public void close() throws IOException { flush(); super.close(); }
+                    };
+                }
+                public void sync() {}
+                public void close() {}
+            };
+        }
+    }
+
     private static byte[] prepareDraft(Path root) throws Exception {
         Path original = root.resolve("synthetic.jpg");
         Bitmap bitmap = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888);
@@ -114,6 +146,42 @@ public final class AndroidBatchPreviewInstrumentedTest {
             assertEquals(PHOTO_ID, preview.reviews.get(0).source.id);
             assertTrue(Files.isRegularFile(firstPlan));
             assertArrayEquals(original, Files.readAllBytes(root.resolve("synthetic.jpg")));
+        } finally {
+            try (Stream<Path> paths = Files.walk(root)) {
+                for (Path path : (Iterable<Path>) paths.sorted(Comparator.reverseOrder())::iterator) Files.delete(path);
+            }
+        }
+    }
+
+    @Test public void cleanupCommittedWithinExecuteRemovesBackupAndReachesCommittedCleaned() throws Exception {
+        Context context = InstrumentationRegistry.getInstrumentation().getTargetContext();
+        Path root = Files.createTempDirectory(context.getCacheDir().toPath(), "batch-autoclean-");
+        try {
+            byte[] original = prepareDraft(root);
+            MutableMemorySource source = new MutableMemorySource(original);
+            AndroidBatchWorkflow workflow = new AndroidBatchWorkflow(context, root,
+                plan -> new ConfirmedBatchExecutor.Resolved(source, "synthetic-autoclean"));
+            AndroidBatchWorkflow.Preview preview = workflow.prepare(FIRST_BATCH, Collections.singletonList(PHOTO_ID));
+            workflow.confirm(FIRST_BATCH, preview.plan.token);
+            boolean[] cleaned = {false};
+            Exception[] cleanupFailure = {null};
+            ConfirmedBatchExecutor.Result result = workflow.execute(FIRST_BATCH, () -> false, (operation, item) -> {
+                if (item.status == ConfirmedBatchExecutor.Status.COMMITTED) {
+                    try { cleaned[0] = workflow.cleanupCommitted(operation, item.reviewId); }
+                    catch (Exception failed) { cleanupFailure[0] = failed; }
+                }
+            });
+            assertNull(cleanupFailure[0]);
+            assertEquals(1, result.items.size());
+            assertEquals(ConfirmedBatchExecutor.Status.COMMITTED, result.items.get(0).status);
+            assertTrue("Automatic post-commit backup cleanup must succeed within active OperationGuard", cleaned[0]);
+            assertFalse(Files.exists(root.resolve("stages").resolve(PHOTO_ID + ".description.jpg")));
+            assertFalse(Files.exists(root.resolve("backups").resolve(PHOTO_ID + ".data")));
+            assertTrue(Files.isRegularFile(root.resolve("committed-history").resolve(PHOTO_ID + ".history")));
+            ConfirmedBatchExecutor.Reopened reopened = workflow.reopenConfirmed(FIRST_BATCH);
+            assertEquals(1, reopened.items.size());
+            assertTrue(reopened.items.get(0).committed);
+            assertTrue(reopened.items.get(0).backupCleaned);
         } finally {
             try (Stream<Path> paths = Files.walk(root)) {
                 for (Path path : (Iterable<Path>) paths.sorted(Comparator.reverseOrder())::iterator) Files.delete(path);

@@ -27,6 +27,7 @@ final class AndroidBatchWorkflow {
     private final ConfirmedBatchExecutor executor;
     private final BatchHistory history;
     private final CommittedHistoryStore committedHistory;
+    private final PrivateDraftWorkflow drafts;
     AndroidBatchWorkflow(Context context, Path root) throws Exception {
         this(context, root, new AndroidBatchSourceResolver(context));
     }
@@ -44,6 +45,7 @@ final class AndroidBatchWorkflow {
         this.resolver = resolver;
         BatchOutcomeStore outcomes = new BatchOutcomeStore(root.resolve("outcomes"));
         committedHistory = new CommittedHistoryStore(root, reviews, journals, backups);
+        drafts = new PrivateDraftWorkflow(root, plans, backups, checkpoints, reviews, journals, committedHistory);
         executor = new ConfirmedBatchExecutor(batches, reviews, journals, new SafePhotoWriter(root.resolve("stages"), reviews, journals), outcomes, committedHistory);
         history = new BatchHistory(batches, reviews, journals, outcomes);
     }
@@ -100,10 +102,11 @@ final class AndroidBatchWorkflow {
             EditJournalStore.State state = journals.read(guard, review).last();
             if (state == EditJournalStore.State.COMMITTED_CLEANED) return true;
             if (state != EditJournalStore.State.COMMITTED) return false;
-            DocumentPhotoSource source = new DocumentPhotoSource(context, android.net.Uri.parse(review.source.sourceUri));
+            ConfirmedBatchExecutor.Resolved resolved = resolver.resolve(review.source);
+            if (resolved == null || resolved.source == null) throw new IOException("Edited photo source unavailable");
             PhotoWriteRecovery.Observation observed = new PhotoWriteRecovery.Observation(
                 EditJournalStore.State.COMMITTED, review.stagedSize, review.stagedSha256);
-            new PrivateDraftWorkflow(root).cleanupCommittedWithinOperation(operation, guard, id, source, observed);
+            drafts.cleanupCommittedWithinOperation(operation, guard, id, resolved.source, observed);
             return true;
         }
     }

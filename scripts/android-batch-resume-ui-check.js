@@ -11,7 +11,7 @@ let counter = 0, dialogs = 0; const pending = new Map();
 socket.onmessage = event => {
   const message = JSON.parse(event.data);
   if (message.method === 'Page.javascriptDialogOpening') {
-    if (!message.params.message.includes('Apply the reviewed edits') || !message.params.message.includes('1 photo(s) were already completed')) throw new Error('Unexpected resume confirmation');
+    if (!message.params.message.includes('Apply reviewed edits') || !message.params.message.includes('1 photo(s) already completed')) throw new Error('Unexpected resume confirmation');
     dialogs++; send('Page.handleJavaScriptDialog', { accept: true }).catch(() => {});
   }
   if (message.id && pending.has(message.id)) {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { batchAttemptReasonText, canReviewSavedBatch, describeSavedAttempt, preflightStopText, validateBatchResult } from '../src/batch-attempt.js';
+import { batchAttemptReasonText, canReviewSavedBatch, describeSavedAttempt, formatApplyConfirmation, preflightStopText, validateBatchResult } from '../src/batch-attempt.js';
 
 const photos = [{ reviewId: 'photo-a', state: 'PENDING' }];
 const saved = { attemptState: 'NEEDS_REVIEW', attemptPhase: 'PREFLIGHT', attemptReason: 'SOURCE_ACCESS_UNAVAILABLE', attemptReviewId: 'photo-a', photos };
@@ -134,4 +134,29 @@ test('live cancellation accepts only a successful incomplete prefix, including a
   assert.equal(validateBatchResult(resolved([first, second, third], true), reviewed), null);
   assert.equal(validateBatchResult(resolved([first, third], true), reviewed), null);
   assert.equal(validateBatchResult(resolved([first, { ...second, status: 'NEEDS_RECOVERY' }], true), reviewed), null);
+});
+
+test('apply confirmation formats concise bulleted lines with conditional details', () => {
+  const retained = formatApplyConfirmation([
+    { reviewId: 'a', gpsAction: 'keep', warnings: [] },
+    { reviewId: 'b', gpsAction: 'replace', warnings: ['MakerNote'], batchState: 'PENDING' },
+  ], { autoCleanupBackup: false });
+  const retainedLines = retained.split('\n');
+  assert.equal(retainedLines[0], 'Apply reviewed edits to 2 photo(s)?');
+  assert.equal(retainedLines[1], '');
+  assert.match(retained, /• 1 metadata warning\(s\) in this review\./);
+  assert.match(retained, /• EXIF GPS updates may leave older values in other location tags\./);
+  assert.match(retained, /• Filenames stay unchanged \(JPEG & ORF\)\./);
+  assert.match(retained, /• File modified times may update on save \(no mtime fix\)\./);
+  assert.match(retained, /• Backups stay in this app until removed\./);
+  assert.doesNotMatch(retained, /already completed/);
+
+  const autoClean = formatApplyConfirmation([
+    { reviewId: 'a', gpsAction: 'keep', batchState: 'COMMITTED' },
+    { reviewId: 'b', gpsAction: 'keep', batchState: 'PENDING' },
+  ], { autoCleanupBackup: true });
+  assert.match(autoClean, /• 1 photo\(s\) already completed \(will be rechecked\)\./);
+  assert.match(autoClean, /• Backups are removed after each verified edit \(cannot restore\)\./);
+  assert.doesNotMatch(autoClean, /EXIF GPS updates/);
+  assert.doesNotMatch(autoClean, /metadata warning/);
 });

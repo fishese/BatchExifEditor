@@ -1,5 +1,13 @@
 # M0a status — updated 2026-12-04
 
+## Post-Apply automatic backup cleanup fix and concise Apply confirmation dialog — 2026-12-04
+
+Following dogfooding feedback on version 13 where **Batch results** still reported `"backup retained"` even when **Remove original backup automatically** was checked, and the **Apply reviewed edits** confirmation prompt appeared as one dense paragraph:
+- **Shared-store automatic backup cleanup (`AndroidBatchWorkflow.java`, `PrivateDraftWorkflow.java`)**: `AndroidBatchWorkflow.cleanupCommitted(operation, id)` previously instantiated `new PrivateDraftWorkflow(root)` with a separate `EditJournalStore` instance, causing `EditJournalStore.requireOperation()` to reject the active `OperationGuard` and `ConfirmedBatchService` to silently retain backups. `AndroidBatchWorkflow` now passes its shared stores (`plans`, `backups`, `checkpoints`, `reviews`, `journals`, `committedHistory`) into a package-private `PrivateDraftWorkflow` constructor and resolves the edited source via `resolver.resolve(review.source)`, allowing `cleanupCommittedWithinOperation` to verify the committed edit, remove `backups/<id>.data`, and advance the journal to `COMMITTED_CLEANED` (`backupRemoved: true`). Added a regression test (`AndroidBatchPreviewInstrumentedTest.cleanupCommittedWithinExecuteRemovesBackupAndReachesCommittedCleaned`).
+- **Readable Apply confirmation dialog (`src/batch-attempt.js`, `web/main.jsx`)**: Extracted `formatApplyConfirmation(items, { autoCleanupBackup })` to present concise bulleted lines with line breaks covering photo count, warnings, already-completed count, EXIF GPS disclosure, unchanged filenames, file modification-time note, partial-batch persistence, and backup removal/retention. Updated `scripts/android-batch-apply-ui-check.js` and `scripts/android-batch-resume-ui-check.js` to match.
+
+All 164 JavaScript tests, 114 Android host tests, Android instrumentation test compilation, and headless Chromium UI checks passed; signed non-debuggable internal candidate version code 14 (`1.0-exif-internal.13`) was built, verified and installed over version 13 on the phone.
+
 ## Default dive-start relative time alignment and streamlined one-tap Prepare & Review flow — 2026-12-04
 
 Following dogfooding feedback on version 12 requesting a simpler default apply workflow and dive-start-anchored relative timestamps:
