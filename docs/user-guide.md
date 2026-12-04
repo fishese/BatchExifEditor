@@ -1,6 +1,6 @@
 # Photo Metadata Editor: initial JPEG editing guide
 
-Prepared against the implementation on 2026-12-04. The write-enabled internal candidate version 7 is installed on the target phone. The per-session clock override and assignment undo/redo described below are later local changes and are not in that installed build. Version 2 passed scoped synthetic folder and individual-selection edit and restore checks. Version 7 passed focused GPS replacement and broader private-staging tests on the phone, but has not repeated the complete phone write. Ordinary builds keep original-photo writing disabled; the internal candidate exposes the Apply workflow below. This guide does not establish support for every device or provider.
+Prepared against the implementation on 2026-12-04. The write-enabled internal candidate version 8 (`1.0-exif-internal.7`) builds from `master` with per-session clock overrides, assignment undo/redo, batch saved-draft check/select controls and the custom app icon (replacing installed version 7 once sideloaded). Version 2 passed scoped synthetic folder and individual-selection edit and restore checks. Version 7 passed focused GPS replacement and broader private-staging tests on the phone, while version 8 has not yet repeated the complete phone write. Ordinary builds keep original-photo writing disabled; the internal candidate exposes the Apply workflow below. This guide does not establish support for every device or provider.
 
 ## Before starting
 
