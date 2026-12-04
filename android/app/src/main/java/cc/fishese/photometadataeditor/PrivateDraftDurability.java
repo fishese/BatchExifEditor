@@ -6,6 +6,8 @@ import android.system.OsConstants;
 import android.system.StructStat;
 import java.io.FileDescriptor;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 
@@ -90,7 +92,8 @@ final class PrivateDraftDurability {
              Pin ready = new Pin(checkpoint.path.resolve(id + ".ready"), false);
              Pin plan = new Pin(plans.path.resolve(id + ".plan"), false);
              Pin review = new Pin(reviews.path.resolve(id + ".review"), false);
-             Pin reference = stages == null ? null : new Pin(stages.path.resolve(id + ".reference.jpg"), false);
+             Pin reference = stages != null && Files.exists(stages.path.resolve(id + ".reference.jpg"), LinkOption.NOFOLLOW_LINKS)
+                 ? new Pin(stages.path.resolve(id + ".reference.jpg"), false) : null;
              Pin staged = stages == null ? null : new Pin(stages.path.resolve(id + ".description.jpg"), false)) {
             Fence held = () -> {
                 interrupted();
@@ -113,7 +116,7 @@ final class PrivateDraftDurability {
             verify(plan, Expected.record(BackupPlanStore.encode(source)), buffer, held, beforeSync);
             verify(review, Expected.record(DraftReviewStore.encode(reviewed)), buffer, held, beforeSync);
             if (stages != null) {
-                verify(reference, originalBytes, buffer, held, beforeSync);
+                if (reference != null) verify(reference, originalBytes, buffer, held, beforeSync);
                 verify(staged, Expected.image(reviewed.stagedSize, reviewed.stagedSha256), buffer, held, beforeSync);
             }
             backup.sync(held, beforeSync);
@@ -133,7 +136,7 @@ final class PrivateDraftDurability {
             plan.check();
             review.check();
             if (stages != null) {
-                reference.check();
+                if (reference != null) reference.check();
                 staged.check();
             }
             held.check();

@@ -30,19 +30,25 @@ public final class ConfirmedBatchService extends Service {
     private static final class Session {
         final String launchId = java.util.UUID.randomUUID().toString();
         final String batchId, token;
+        final boolean removeBackupAfterApply;
         final CompletableFuture<JSObject> completion = new CompletableFuture<>();
         volatile boolean stop, started, finished, timeout;
         volatile int completed, total;
-        Session(String batchId, String token) { this.batchId = batchId; this.token = token; }
+        Session(String batchId, String token, boolean removeBackupAfterApply) {
+            this.batchId = batchId; this.token = token; this.removeBackupAfterApply = removeBackupAfterApply;
+        }
     }
     static CompletableFuture<JSObject> startConfirmed(Activity activity, String batchId, String token) {
+        return startConfirmed(activity, batchId, token, false);
+    }
+    static CompletableFuture<JSObject> startConfirmed(Activity activity, String batchId, String token, boolean removeBackupAfterApply) {
         OriginalPhotoEditing.requireAvailable(Build.VERSION.SDK_INT, BuildConfig.WRITE_ACCEPTANCE);
         if (!(activity instanceof MainActivity)
                 || !((MainActivity) activity).isResumedForBatchStart()) throw new IllegalStateException("Visible confirmation required");
         Session session;
         synchronized (LOCK) {
             if (latest != null && !latest.finished) throw new IllegalStateException("An edit is already running");
-            latest = session = new Session(batchId, token);
+            latest = session = new Session(batchId, token, removeBackupAfterApply);
         }
         try {
             // Only an unguessable, in-memory launch capability crosses the service boundary.
@@ -128,11 +134,18 @@ public final class ConfirmedBatchService extends Service {
                 session.total = workflow.history().inspect(session.batchId).items.size();
                 updateNotification();
                 Map<String, GalleryRefresher.Result> gallery = new HashMap<>();
+                Map<String, Boolean> backupRemoved = new HashMap<>();
                 ConfirmedBatchExecutor.Result result = workflow.execute(session.batchId, () -> session.stop, (operation, item) -> {
                     if (item.status == ConfirmedBatchExecutor.Status.COMMITTED || item.status == ConfirmedBatchExecutor.Status.ALREADY_COMMITTED) {
                         try { gallery.put(item.reviewId, workflow.refreshCommitted(operation, item.reviewId)); }
                         catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); gallery.put(item.reviewId, GalleryRefresher.Result.UNAVAILABLE); }
                         catch (Exception unavailable) { gallery.put(item.reviewId, GalleryRefresher.Result.UNAVAILABLE); }
+                        if (session.removeBackupAfterApply && !Thread.currentThread().isInterrupted()) {
+                            try {
+                                if (workflow.cleanupCommitted(operation, item.reviewId)) backupRemoved.put(item.reviewId, Boolean.TRUE);
+                            } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+                            catch (Exception unavailable) { /* Retain backup safely for manual cleanup if automatic cleanup could not verify. */ }
+                        }
                     }
                     session.completed++; updateNotification();
                 });
@@ -141,6 +154,7 @@ public final class ConfirmedBatchService extends Service {
                     JSObject entry = new JSObject(); entry.put("reviewId", item.reviewId); entry.put("status", item.status.name());
                     if (item.reason != null) entry.put("reason", item.reason.name());
                     if (gallery.containsKey(item.reviewId)) entry.put("gallery", gallery.get(item.reviewId).name());
+                    if (Boolean.TRUE.equals(backupRemoved.get(item.reviewId))) entry.put("backupRemoved", true);
                     items.put(entry);
                 }
                 response = new JSObject(); response.put("cancelled", result.cancelled); response.put("items", items);

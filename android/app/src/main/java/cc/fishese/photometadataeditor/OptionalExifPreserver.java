@@ -204,9 +204,16 @@ final class OptionalExifPreserver {
     static Path createCandidate(Path directory, Path reference, Path staged, String id) throws Exception {
         if (id == null || !id.matches("[a-f0-9]{32}")) throw new IllegalArgumentException("Invalid stage ID");
         Path dir = directory.toRealPath(LinkOption.NOFOLLOW_LINKS);
-        if (!Files.isRegularFile(reference, LinkOption.NOFOLLOW_LINKS) || !Files.isRegularFile(staged, LinkOption.NOFOLLOW_LINKS)
-            || !dir.equals(reference.toRealPath(LinkOption.NOFOLLOW_LINKS).getParent()) || !dir.equals(staged.toRealPath(LinkOption.NOFOLLOW_LINKS).getParent())
-            || !reference.getFileName().toString().equals(id + ".reference.jpg") || !staged.getFileName().toString().equals(id + ".description.jpg")) throw new IOException("Private draft required");
+        if (!Files.isRegularFile(reference, LinkOption.NOFOLLOW_LINKS) || !Files.isRegularFile(staged, LinkOption.NOFOLLOW_LINKS))
+            throw new IOException("Private draft required");
+        Path realRef = reference.toRealPath(LinkOption.NOFOLLOW_LINKS);
+        Path siblingBackups = dir.getParent() != null ? dir.getParent().resolve("backups") : null;
+        boolean validRef = dir.equals(realRef.getParent()) && reference.getFileName().toString().equals(id + ".reference.jpg")
+            || siblingBackups != null && Files.isDirectory(siblingBackups, LinkOption.NOFOLLOW_LINKS)
+                && siblingBackups.toRealPath(LinkOption.NOFOLLOW_LINKS).equals(realRef.getParent())
+                && reference.getFileName().toString().equals(id + ".data");
+        if (!validRef || !dir.equals(staged.toRealPath(LinkOption.NOFOLLOW_LINKS).getParent())
+            || !staged.getFileName().toString().equals(id + ".description.jpg")) throw new IOException("Private draft required");
         ExifTagInventory.Inventory before;
         try (InputStream in = Files.newInputStream(reference, LinkOption.NOFOLLOW_LINKS)) { before = ExifTagInventory.inspect(in); }
         byte[] payload = readExif(staged);

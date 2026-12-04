@@ -115,6 +115,6 @@ export function createReviewSnapshot(items, gpsMode, options = {}) {
   const size = sizeSummary(files, knownSize), backup = sizeSummary(assigned, knownSize);
   // Sum the per-photo allowance from PrivateDraftWorkflow.requiredBytes.
   const draftSpace = sizeSummary(assigned, size =>
-    Number.isSafeInteger(size) && size > 0 ? 4n * BigInt(size) + 2n * 1024n * 1024n : null);
+    Number.isSafeInteger(size) && size > 0 ? 3n * BigInt(size) + 2n * 1024n * 1024n : null);
   return freeze({ version: 1, kind: 'non-executable-review', createdAt: new Date().toISOString(), gpsMode, ...size, backup, draftSpace, files });
 }

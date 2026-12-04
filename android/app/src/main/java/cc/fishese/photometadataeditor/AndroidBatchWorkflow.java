@@ -86,9 +86,25 @@ final class AndroidBatchWorkflow {
         journals.requireOperation(root, operation);
         try (EditJournalStore.Guard guard = journals.acquire(id)) {
             EditJournalStore.requirePhotoOperation(root, id, operation, guard);
-            PreparedDraftReview review = reviews.readForRecovery(id);
-            if (journals.read(guard, review).last() != EditJournalStore.State.COMMITTED) return GalleryRefresher.Result.UNAVAILABLE;
+            PreparedDraftReview review = reviews.readForCleanup(id);
+            EditJournalStore.State state = journals.read(guard, review).last();
+            if (state != EditJournalStore.State.COMMITTED && state != EditJournalStore.State.COMMITTED_CLEANED) return GalleryRefresher.Result.UNAVAILABLE;
             return GalleryRefresher.refresh(root, operation, guard, context, review.source, review.stagedSha256, review.stagedSize);
+        }
+    }
+    boolean cleanupCommitted(EditJournalStore.OperationGuard operation, String id) throws Exception {
+        journals.requireOperation(root, operation);
+        try (EditJournalStore.Guard guard = journals.acquire(id)) {
+            EditJournalStore.requirePhotoOperation(root, id, operation, guard);
+            PreparedDraftReview review = reviews.readForCleanup(id);
+            EditJournalStore.State state = journals.read(guard, review).last();
+            if (state == EditJournalStore.State.COMMITTED_CLEANED) return true;
+            if (state != EditJournalStore.State.COMMITTED) return false;
+            DocumentPhotoSource source = new DocumentPhotoSource(context, android.net.Uri.parse(review.source.sourceUri));
+            PhotoWriteRecovery.Observation observed = new PhotoWriteRecovery.Observation(
+                EditJournalStore.State.COMMITTED, review.stagedSize, review.stagedSha256);
+            new PrivateDraftWorkflow(root).cleanupCommittedWithinOperation(operation, guard, id, source, observed);
+            return true;
         }
     }
     GalleryRefresher.Result refreshRestored(String id) throws Exception {

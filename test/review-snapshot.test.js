@@ -67,7 +67,7 @@ test('snapshot flags duplicate estimated capture times and reports incomplete si
   assert.equal(createReviewSnapshot([{ photo: photo('a', Number.MAX_SAFE_INTEGER), session }, { photo: photo('b', 1), session }], 'keep').knownBytes, null);
 });
 
-test('draft space sums four copies and an allowance for each assigned photo', () => {
+test('draft space sums three copies and an allowance for each assigned photo', () => {
   const mib = 1024 * 1024;
   const snapshot = createReviewSnapshot([
     { photo: { size: 3 * mib }, session: {} },
@@ -75,7 +75,7 @@ test('draft space sums four copies and an allowance for each assigned photo', ()
     { photo: { size: 20 * mib }, session: null },
   ], 'keep');
 
-  assert.deepEqual(snapshot.draftSpace, { knownBytes: 44 * mib, unknownSizes: 0 });
+  assert.deepEqual(snapshot.draftSpace, { knownBytes: 34 * mib, unknownSizes: 0 });
   assert.ok(Object.isFrozen(snapshot.draftSpace));
   assert.deepEqual(createReviewSnapshot([{ photo: { size: 20 * mib } }], 'keep').draftSpace,
     { knownBytes: 0, unknownSizes: 0 });
@@ -90,14 +90,14 @@ test('draft space marks assigned photos without a safe positive size and keeps t
     { knownBytes: 0, unknownSizes: missingSizes.length });
   items.push({ photo: { size: 1024 }, session: {} });
   assert.deepEqual(createReviewSnapshot(items, 'keep').draftSpace,
-    { knownBytes: 2 * 1024 * 1024 + 4096, unknownSizes: missingSizes.length });
+    { knownBytes: 2 * 1024 * 1024 + 3072, unknownSizes: missingSizes.length });
 });
 
 test('draft space reports overflow even when the source total and each individual allowance are representable', () => {
   const item = { photo: { size: 2 ** 50 }, session: {} };
   assert.ok(Number.isSafeInteger(createReviewSnapshot([item], 'keep').draftSpace.knownBytes));
-  const snapshot = createReviewSnapshot([item, item], 'keep');
-  assert.equal(snapshot.knownBytes, 2 ** 51);
+  const snapshot = createReviewSnapshot([item, item, item], 'keep');
+  assert.equal(snapshot.knownBytes, 3 * (2 ** 50));
   assert.deepEqual(snapshot.draftSpace, { knownBytes: null, unknownSizes: 0 });
 });
 

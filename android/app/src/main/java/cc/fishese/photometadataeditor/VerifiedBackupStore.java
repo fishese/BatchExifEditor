@@ -59,6 +59,11 @@ final class VerifiedBackupStore {
     private static void validateId(String id) {
         if (id == null || !id.matches("[a-f0-9]{32}")) throw new IllegalArgumentException("Invalid backup ID");
     }
+    Path dataPath(String id) throws IOException {
+        validateId(id);
+        directory.requireAttached();
+        return data(id);
+    }
     InputStream openData(String id) throws IOException {
         validateId(id);
         directory.requireAttached();

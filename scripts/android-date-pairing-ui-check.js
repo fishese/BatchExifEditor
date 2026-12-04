@@ -81,10 +81,10 @@ try {
   await click('Use device timezone');
   await waitFor(`(() => {const z=Intl.DateTimeFormat().resolvedOptions().timeZone;const e=[...document.querySelectorAll('label')].find(l=>l.textContent.trim().startsWith('Batch site IANA timezone')).querySelector('input');const c=[...document.querySelectorAll('label')].find(l=>l.textContent.includes('I confirm this timezone applies')).querySelector('input');return e.value===z && localStorage.getItem('pme.preferredZone')===z && !c.checked;})()`, 'Device timezone button did not persist the chosen timezone and clear confirmation');
   await select('Align photo dates', `'paired'`);
-  await waitFor(`document.body.textContent.includes('Choose a photo and a dive with available dates') && [...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Create review snapshot').disabled`, 'Incomplete pairing did not block review');
+  await waitFor(`document.body.textContent.includes('Choose a photo and a dive with available dates') && [...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Preview changes & continue').disabled`, 'Incomplete pairing did not block review');
   await select('Photo day', `'content://pme-date/photo1'`);
   await select('Dive day', `[...s.options].find(o=>o.textContent.includes('Synthetic first dive')).value`);
-  await waitFor(`document.body.textContent.includes('Date shift: +784 day(s)') && ![...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Create review snapshot').disabled`, 'Explicit pair did not update the day shift');
+  await waitFor(`document.body.textContent.includes('Date shift: +784 day(s)') && ![...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Preview changes & continue').disabled`, 'Explicit pair did not update the day shift');
   // Fit the synthetic groups on the emulator viewport while exercising the real
   // Android WebView pointer handling. The bridge remains mocked; no files change.
   await evaluate(`(() => {const container=document.querySelector('.photo-groups');container.style.zoom='0.6';container.scrollIntoView({block:'center'});})()`);
@@ -115,10 +115,10 @@ try {
   await waitFor(`!![...document.querySelectorAll('label')].find(l=>l.textContent.trim().startsWith('Assignment'))`, 'Synthetic photo details did not open');
   await select('Assignment', `JSON.stringify(['manual','','second'])`);
   await select('Dive day', `''`);
-  await waitFor(`document.body.textContent.includes('Choose a photo and a dive with available dates') && [...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Create review snapshot').disabled`, 'Incomplete pairing did not block a manually assigned photo');
+  await waitFor(`document.body.textContent.includes('Choose a photo and a dive with available dates') && [...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Preview changes & continue').disabled`, 'Incomplete pairing did not block a manually assigned photo');
   await select('Dive day', `[...s.options].find(o=>o.textContent.includes('Synthetic first dive')).value`);
   await waitFor(`[...document.querySelectorAll('label')].find(l=>l.textContent.trim().startsWith('Assignment')).querySelector('select').value===JSON.stringify(['manual','','second'])`, 'Manual assignment was not retained after completing the pair');
-  await click('Create review snapshot');
+  await click('Preview changes & continue');
   await waitFor(`!![...document.querySelectorAll('h2')].find(h=>h.textContent.trim()==='Original photo access')`, 'Review snapshot did not appear');
   await select('Photo day', `'content://pme-date/photo2'`);
   await waitFor(`document.body.textContent.includes('Date shift: +783 day(s)') && ![...document.querySelectorAll('h2')].find(h=>h.textContent.trim()==='Original photo access')`, 'Pairing change did not invalidate the prior review');
@@ -137,7 +137,7 @@ try {
   await waitFor(`![...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Resolve photo offsets').disabled`, 'Timezone confirmation was not accepted');
   await click('Resolve photo offsets'); await delay(300);
   await waitFor(`document.body.textContent.includes('Site offset (Asia/Singapore): UTC+08:00')`, 'Synthetic offsets were not resolved');
-  await click('Create review snapshot');
+  await click('Preview changes & continue');
   await waitFor(`!![...document.querySelectorAll('h2')].find(h=>h.textContent.trim()==='Original photo access')`, 'Corrected review did not appear');
   await click('Check original photo access');
   await waitFor(`(document.body.textContent.match(/Original bytes read and fingerprinted/g)||[]).length===3`, 'Synthetic source fingerprints did not complete');
@@ -156,7 +156,7 @@ try {
   await waitFor(`![...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Resolve photo offsets').disabled`, 'Timezone confirmation was not renewed for session overrides');
   await click('Resolve photo offsets');
   await waitFor(`document.body.textContent.includes('Site offset (Asia/Singapore): UTC+08:00')`, 'Session override offset did not resolve');
-  await click('Create review snapshot');
+  await click('Preview changes & continue');
   await waitFor(`!![...document.querySelectorAll('h2')].find(h=>h.textContent.trim()==='Original photo access')`, 'Session override review did not appear');
   await click('Check original photo access');
   await waitFor(`(document.body.textContent.match(/Original bytes read and fingerprinted/g)||[]).length===3`, 'Session override source checks did not complete');
@@ -175,13 +175,13 @@ try {
   await waitFor(`JSON.parse(localStorage.getItem('pme.batch.v1')||'{}').datePairing?.photoDate==='2024-01-02'`, 'Date-pair evidence was not persisted');
   await evaluate(`const s=JSON.parse(localStorage.getItem('pme.sessions.v1'));s[0].start.localWallTime='2026-02-25T09:00:00';localStorage.setItem('pme.sessions.v1',JSON.stringify(s))`);
   await send('Page.reload'); await resume(true);
-  await waitFor(`document.body.textContent.includes('Select a reference again if its date changed') && [...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Create review snapshot').disabled`, 'Changed dive date did not invalidate saved pairing');
+  await waitFor(`document.body.textContent.includes('Select a reference again if its date changed') && [...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Preview changes & continue').disabled`, 'Changed dive date did not invalidate saved pairing');
   await evaluate(`const sessions=JSON.parse(localStorage.getItem('pme.sessions.v1'));sessions[0].start.localWallTime='2026-02-23T09:00:00';localStorage.setItem('pme.sessions.v1',JSON.stringify(sessions));const batch=JSON.parse(localStorage.getItem('pme.batch.v1'));delete batch.datePairing.photoDate;localStorage.setItem('pme.batch.v1',JSON.stringify(batch))`);
   await send('Page.reload'); await resume(true);
-  await waitFor(`document.body.textContent.includes('Select a reference again if its date changed') && [...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Create review snapshot').disabled`, 'Missing saved reference-date evidence did not block review');
+  await waitFor(`document.body.textContent.includes('Select a reference again if its date changed') && [...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Preview changes & continue').disabled`, 'Missing saved reference-date evidence did not block review');
   await select('Photo day', `'content://pme-date/photo2'`);
   await waitFor(`document.body.textContent.includes('Date shift: +783 day(s)')`, 'Missing reference evidence could not be reselected');
   await send('Page.reload'); await resume(true, true);
-  await waitFor(`document.body.textContent.includes('Select a reference again if its date changed') && [...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Create review snapshot').disabled`, 'Changed photo date did not invalidate saved pairing');
+  await waitFor(`document.body.textContent.includes('Select a reference again if its date changed') && [...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Preview changes & continue').disabled`, 'Changed photo date did not invalidate saved pairing');
   console.log('Synthetic Android UI verified touchscreen reassignment, undo/redo, pairing, session-specific draft corrections, persistence, stale references, and anchor invalidation.');
 } finally { socket.close(); }

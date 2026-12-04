@@ -89,6 +89,26 @@ final class PrivateDraftInventory {
         }
         return Collections.unmodifiableList(entries);
     }
+    // After a photo edit is committed and recorded in history, the staged draft
+    // copies are no longer needed; keep the verified backup for rollback until cleaned up.
+    static void discardStagedCopies(Path root, String id, EditJournalStore.OperationGuard operation,
+                                    EditJournalStore.Guard photo) throws IOException, InterruptedException {
+        if (id == null || !id.matches("[a-f0-9]{32}")) throw new IllegalArgumentException("Invalid draft ID");
+        EditJournalStore.requireNoTimestampEvidence(root, id, operation, photo);
+        Path stageDir = root.resolve("stages");
+        if (!Files.isDirectory(stageDir, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Draft storage unavailable");
+        String[] suffixes = { ".preserve.partial", ".description.jpg", ".reference.jpg" };
+        for (String suffix : suffixes) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException("Stage cleanup interrupted");
+            Path file = stageDir.resolve(id + suffix);
+            BasicFileAttributes attributes;
+            try { attributes = Files.readAttributes(file, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS); }
+            catch (java.nio.file.NoSuchFileException missing) { continue; }
+            if (!attributes.isRegularFile()) throw new IOException("Private copy requires review");
+            EditJournalStore.requirePhotoOperation(root, id, operation, photo);
+            Files.delete(file);
+        }
+    }
     // Keep the small plan, review, and journal as a durable cleanup record.
     // Delete the backup data last so an interrupted cleanup retains it as long
     // as possible. The workflow verifies the source before calling this.

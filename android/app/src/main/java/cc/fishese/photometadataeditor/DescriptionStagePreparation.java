@@ -71,8 +71,7 @@ final class DescriptionStagePreparation {
         if (plan == null) throw new IllegalArgumentException("Missing stage input");
         if (jobId != null && (captureTime == null || !jobId.matches("[a-f0-9]{32}"))) throw new IllegalArgumentException("Provenance needs a capture plan and valid job ID");
         if (checkpoints.inspect(plan) != BackupCheckpointStore.Inspection.MATCHING_CHECKPOINT) throw new IOException("Backup requires review");
-        Path reference = path(plan.id, ".reference.jpg"), staged = path(plan.id, ".description.jpg");
-        copyBackup(plan, reference, held);
+        Path reference = backups.dataPath(plan.id), staged = path(plan.id, ".description.jpg");
         copyBackup(plan, staged, held);
         if (checkpoints.inspect(plan) != BackupCheckpointStore.Inspection.MATCHING_CHECKPOINT) throw new IOException("Backup changed during staging");
         try (InputStream input = Files.newInputStream(staged, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {

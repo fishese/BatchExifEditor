@@ -166,7 +166,7 @@ try {
   assert.equal(await evaluate(`getComputedStyle(${tile('first')}).touchAction`), 'auto');
 
   await delay(150);
-  await evaluate(`(${button('Create review snapshot')}).click()`);
+  await evaluate(`(${button('Preview changes & continue')}).click()`);
   await waitFor(`(${review}).textContent.includes('2 photo(s)')`);
   await center('First dive');
   const swipeStart = await position(tile('first'));
@@ -237,29 +237,32 @@ try {
   await evaluate(`(${redo}).click()`);
   await waitFor(`${containsPhoto('First dive', 'first')} && !Object.hasOwn(JSON.parse(localStorage.getItem('pme.batch.v1')).moves, 'content://pme-synthetic/first')`);
   await delay(150);
-  await evaluate(`(${button('Create review snapshot')}).click()`);
+  await evaluate(`(${button('Preview changes & continue')}).click()`);
   await waitFor(`!!(${button('Recheck sources')})`);
+  assert.equal(await evaluate(`(${button('Preview changes & continue')}).classList.contains('primary')`), true);
+  assert.equal(await evaluate(`document.querySelector('.review-details')?.open`), false);
+  assert.equal(await evaluate(`(${review}).textContent.includes('three copies')`), true);
   await evaluate(`(${button('Recheck sources')}).click()`);
   await waitFor(`(${assignment}).disabled && !${handle('first')}`);
   assert.equal(await evaluate(`!!${handle('second')}`), true);
-  assert.equal(await evaluate(`(${button('Create review snapshot')}).disabled`), true);
+  assert.equal(await evaluate(`(${button('Preview changes & continue')}).disabled`), true);
   assert.equal(await evaluate(historyEmpty), true);
   await evaluate(`(${button('Rescan selected photos')}).click()`);
-  await waitFor(`${containsPhoto('Unassigned', 'first')} && !(${button('Create review snapshot')}).disabled`);
+  await waitFor(`${containsPhoto('Unassigned', 'first')} && !(${button('Preview changes & continue')}).disabled`);
   assert.equal(await evaluate(historyEmpty), true);
   console.log('Thumbnail scrolling, touch and mouse drops, edge scrolling, cancellation, review invalidation, Unassigned, manual selection, reset, and source locks passed.');
 
   await evaluate(`(${button('Forget saved photos')}).click()`);
   await waitFor(`!(${button('Forget saved photos')})`);
   await evaluate(`(${button('Select photos')}).click()`);
-  await waitFor(`!(${button('Create review snapshot')}).disabled && ${containsPhoto('First dive', 'second')}`);
+  await waitFor(`!(${button('Preview changes & continue')}).disabled && ${containsPhoto('First dive', 'second')}`);
   await evaluate(`${tile('first')}.click()`);
   await waitFor(`!!${detail}`);
   await evaluate(`document.querySelector('.session-clock').open = true`);
   await updateInput(override(0), '36000');
   await waitFor(`${detail}.textContent.includes('2023-12-31T23:00:00')`);
   assert.equal(await evaluate(containsPhoto('First dive', 'first')), true);
-  await evaluate(`(${button('Create review snapshot')}).click()`);
+  await evaluate(`(${button('Preview changes & continue')}).click()`);
   await waitFor(`(${review}).textContent.includes('Session camera clock error: 36000 s (batch: 0 s)')`);
 
   await updateInput(input('Batch site IANA timezone'), 'UTC');
@@ -273,7 +276,7 @@ try {
   await waitFor(`!(${button('Resolve photo offsets')}).disabled`);
   await evaluate(`window.holdResolution = true; (${button('Resolve photo offsets')}).click()`);
   await waitFor('!!window.finishResolution');
-  await evaluate(`(${button('Create review snapshot')}).click()`);
+  await evaluate(`(${button('Preview changes & continue')}).click()`);
   await waitFor(`!!(${button('Recheck sources')})`);
   await updateInput(override(0), '60');
   await evaluate('window.holdResolution = false; window.finishResolution();');
@@ -296,7 +299,7 @@ try {
   await waitFor(`!(${button('Resolve photo offsets')}).disabled`);
   await evaluate(`(${button('Resolve photo offsets')}).click()`);
   await waitFor(`${detail}.textContent.includes('Site offset (UTC)')`);
-  await evaluate(`(${button('Create review snapshot')}).click()`);
+  await evaluate(`(${button('Preview changes & continue')}).click()`);
   await waitFor(`!!(${button('Recheck sources')})`);
   await evaluate(`(${redo}).click()`);
   await waitFor(`${containsPhoto('Second dive', 'first')} && ${detail}.textContent.includes('2024-01-01T09:00:30')`);
@@ -306,7 +309,7 @@ try {
   await evaluate(`(${button('Resolve photo offsets')}).click()`);
   await waitFor(`${detail}.textContent.includes('Site offset (UTC)')`);
   assert.deepEqual(await evaluate('window.syntheticResolutions.slice(-2)'), ['2024-01-01T09:00:30', '2024-01-01T08:59:00']);
-  await evaluate(`(${button('Create review snapshot')}).click()`);
+  await evaluate(`(${button('Preview changes & continue')}).click()`);
   await waitFor(`!!(${button('Check original photo access')})`);
   await evaluate(`(${button('Check original photo access')}).click()`);
   await waitFor(`document.body.textContent.includes('Original bytes read and fingerprinted')`);
@@ -327,7 +330,7 @@ try {
   await evaluate(`(${button('Resolve photo offsets')}).click()`);
   await waitFor(`window.syntheticResolutions.length === 1 && !(${button('Resolve photo offsets')})?.disabled`);
   assert.deepEqual(await evaluate('window.syntheticResolutions'), ['2024-01-01T08:59:00']);
-  await evaluate(`(${button('Create review snapshot')}).click()`);
+  await evaluate(`(${button('Preview changes & continue')}).click()`);
   await waitFor(`(${review}).textContent.includes('Check the batch and session camera clock errors')`);
   await evaluate(`(${button('Check original photo access')}).click()`);
   await waitFor(`document.body.textContent.includes('Original bytes read and fingerprinted')`);

@@ -98,6 +98,7 @@ final class CommittedHistoryStore {
         this.stages = root.resolve("stages");
         this.reviews = reviews; this.journals = journals; this.backups = backups;
     }
+    Path root() { return root; }
     private static BackupDirectory historyDirectory(Path path, BeforeHistorySync probe) throws IOException {
         return BackupDirectory.existingAndroid(path, () -> probe.run(path));
     }
@@ -173,6 +174,26 @@ final class CommittedHistoryStore {
     void record(EditJournalStore.OperationGuard operation, EditJournalStore.Guard guard, PreparedDraftReview review)
         throws Exception {
         DraftPreparationCheck held = requireCommittedReview(operation, guard, review, EditJournalStore.State.COMMITTED);
+        Path target = path(review.source.id);
+        if (hasIndex(target)) {
+            if (!review.matchesBackup()) throw new IOException("Committed backup needs review");
+            try (BackupDirectory.Pin boundary = appData.pin();
+                 BackupDirectory.Pin parent = rootParent.pin();
+                 BackupDirectory.Pin draft = draftRoot.pin();
+                 BackupDirectory.Pin history = directory.pin()) {
+                List<BackupDirectory.Pin> pins = Arrays.asList(history, draft, parent, boundary);
+                checkStorage(operation, held, pins);
+                byte[] existing = bounded(target);
+                Entry decoded = decode(review.source.id, existing);
+                if (!decoded.reviewToken.equals(SafePhotoWriter.confirmationToken(review))
+                    || !decoded.originalCaptureTime.equals(review.time.original)
+                    || !Objects.equals(decoded.originalSubseconds, review.time.subseconds))
+                    throw new IOException("Existing history differs");
+                forceMatchingIndex(target, existing);
+                syncIndex(operation, held, pins, target, existing);
+            }
+            return;
+        }
         if (!review.matchesPrivateCopies()) throw new IOException("Committed copies need review");
         String sourceHash, stagedHash;
         held.check();
@@ -196,7 +217,6 @@ final class CommittedHistoryStore {
         Entry entry = new Entry(review.source.id, SafePhotoWriter.confirmationToken(review), coded, review.time.original, review.time.subseconds,
             provenance.originalFileName, provenance.initialJobId, provenance.originalOffset);
         byte[] encoded = encode(entry);
-        Path target = path(entry.id);
         try (BackupDirectory.Pin boundary = appData.pin();
              BackupDirectory.Pin parent = rootParent.pin();
              BackupDirectory.Pin draft = draftRoot.pin();
@@ -282,7 +302,7 @@ final class CommittedHistoryStore {
         journals.requireOperation(root, operation);
         try (EditJournalStore.Guard guard = journals.acquire(id)) {
             EditJournalStore.requirePhotoOperation(root, id, operation, guard);
-            record(operation, guard, reviews.read(id));
+            record(operation, guard, hasIndex(path(id)) ? reviews.readForRecovery(id) : reviews.read(id));
         }
     }
     private List<String> ids(EditJournalStore.OperationGuard operation) throws IOException {

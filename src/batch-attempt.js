@@ -20,7 +20,7 @@ const processingReasons = new Set(['RESULT_RECORD_UNVERIFIED', 'PROCESSING_FAILE
 const galleryResults = new Set(['SCANNED', 'UNAVAILABLE', 'TIMED_OUT']);
 const savedEditStates = new Set(['COMMITTED', 'COMMITTED_RESULT_MISSING', 'EDITED_CLEANUP_INTERRUPTED', 'EDITED_BACKUP_REMOVED']);
 const remainingEditStates = new Set(['PENDING', 'COMMITTED_RESULT_MISSING']);
-const reviewablePhotoStates = new Set([...remainingEditStates, 'COMMITTED', 'NO_CHANGE']);
+const reviewablePhotoStates = new Set([...remainingEditStates, 'COMMITTED', 'EDITED_BACKUP_REMOVED', 'NO_CHANGE']);
 const attemptLabels = new Map([
   ['STARTED', 'The last attempt did not finish recording its result. Check each photo’s status before continuing.'],
   ['FINISHED', 'The last attempt finished.'],
@@ -87,6 +87,7 @@ export function validateBatchResult(result, reviewed) {
     }
     if (Object.hasOwn(item, 'reason') && (!failed || !processingReasons.has(item.reason))) return null;
     if (Object.hasOwn(item, 'gallery') && (!editedStatuses.has(item.status) || !galleryResults.has(item.gallery))) return null;
+    if (Object.hasOwn(item, 'backupRemoved') && (!editedStatuses.has(item.status) || typeof item.backupRemoved !== 'boolean')) return null;
   }
 
   if (kind === 'FINISHED' && result.items.length !== reviewed.length) return null;

@@ -87,7 +87,7 @@ test('live preflight messages require an allowlisted reason, a reviewed photo an
 });
 
 test('live batch completion requires one valid result per photo in review order', () => {
-  const items = [{ ...first, gallery: 'SCANNED' }, second, third];
+  const items = [{ ...first, gallery: 'SCANNED', backupRemoved: true }, second, { ...third, backupRemoved: false }];
   assert.deepEqual(validateBatchResult(resolved(items), reviewed), { kind: 'FINISHED', items, preflightStop: null });
   for (const malformed of [
     undefined, null, [], {}, { cancelled: false }, { items }, { items, cancelled: 0 },
@@ -99,10 +99,21 @@ test('live batch completion requires one valid result per photo in review order'
     resolved([{ ...first, reason: 'PROCESSING_FAILED' }, second, third]),
     resolved([{ ...first, gallery: 'unexpected gallery result' }, second, third]),
     resolved([first, { ...second, gallery: 'SCANNED' }, third]),
+    resolved([{ ...first, backupRemoved: 'yes' }, second, third]),
+    resolved([first, { ...second, backupRemoved: true }, third]),
   ]) {
     assert.equal(validateBatchResult(malformed, reviewed), null);
   }
   assert.equal(validateBatchResult(resolved(items), [reviewed[0], reviewed[0], reviewed[2]]), null);
+});
+
+test('saved batches remain reviewable when earlier photos already had backups removed', () => {
+  const partiallyCleaned = {
+    available: true,
+    photos: [{ reviewId: 'photo-a', state: 'EDITED_BACKUP_REMOVED' }, { reviewId: 'photo-b', state: 'PENDING' }],
+  };
+  assert.equal(canReviewSavedBatch(partiallyCleaned), true);
+  assert.equal(canReviewSavedBatch({ available: true, photos: [{ reviewId: 'photo-a', state: 'EDITED_BACKUP_REMOVED' }] }), false);
 });
 
 test('live processing failures keep earlier successes and accept older results without a reason', () => {

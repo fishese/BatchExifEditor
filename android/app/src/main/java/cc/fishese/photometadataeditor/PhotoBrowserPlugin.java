@@ -104,7 +104,10 @@ public final class PhotoBrowserPlugin extends Plugin {
         }
         // Show metadata from the verified private original, not the staged output.
         try {
-            Path reference = getContext().getFilesDir().toPath().resolve("private-draft-reviews").resolve("stages").resolve(review.source.id + ".reference.jpg");
+            Path root = getContext().getFilesDir().toPath().resolve("private-draft-reviews");
+            Path backup = root.resolve("backups").resolve(review.source.id + ".data");
+            Path legacyReference = root.resolve("stages").resolve(review.source.id + ".reference.jpg");
+            Path reference = Files.exists(backup, LinkOption.NOFOLLOW_LINKS) ? backup : legacyReference;
             String layout;
             try (InputStream header = java.nio.file.Files.newInputStream(reference, java.nio.file.LinkOption.NOFOLLOW_LINKS)) { layout = XmpLayoutGuard.inspect(header); }
             try (InputStream input = java.nio.file.Files.newInputStream(reference, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
@@ -242,9 +245,11 @@ public final class PhotoBrowserPlugin extends Plugin {
                     JSArray items = new JSArray();
                     for (ConfirmedBatchExecutor.Reviewed item : reopened.items) {
                         if (Thread.currentThread().isInterrupted()) throw new InterruptedException("Batch review cancelled");
-                        if (!item.review.matchesPrivateCopies()) throw new IOException("Draft or backup changed");
+                        if (!item.backupCleaned && !(item.committed ? item.review.matchesBackup() : item.review.matchesPrivateCopies()))
+                            throw new IOException("Draft or backup changed");
                         JSObject value = draftResponse(item.review);
-                        if (!item.review.matchesPrivateCopies()) throw new IOException("Draft or backup changed");
+                        if (!item.backupCleaned && !(item.committed ? item.review.matchesBackup() : item.review.matchesPrivateCopies()))
+                            throw new IOException("Draft or backup changed");
                         value.put("batchState", item.committed ? "COMMITTED" : item.completedNoChange ? "NO_CHANGE" : "PENDING"); items.put(value);
                     }
                     JSObject response = new JSObject(); response.put("batchId", reopened.plan.id); response.put("reviewToken", reopened.plan.token); response.put("items", items);
@@ -289,6 +294,7 @@ public final class PhotoBrowserPlugin extends Plugin {
         Activity activity = getActivity();
         if (activity == null) { call.reject("Return to the app before confirming edits"); return; }
         String mutationId = call.getString("mutationId");
+        boolean removeBackupAfterApply = Boolean.TRUE.equals(call.getBoolean("removeBackupAfterApply"));
         activity.runOnUiThread(() -> {
             if (!SOURCE_MUTATIONS.claim(mutationId)) {
                 call.reject("The edit expired. Check saved batches and review it again.");
@@ -298,7 +304,7 @@ public final class PhotoBrowserPlugin extends Plugin {
                 if (getActivity() != activity || activity.isFinishing() || activity.isDestroyed()
                         || !(activity instanceof MainActivity) || !((MainActivity) activity).isResumedForBatchStart())
                     throw new IllegalStateException("Return to the app before confirming edits");
-                ConfirmedBatchService.startConfirmed(activity, batchId, token).whenComplete((result, failure) -> {
+                ConfirmedBatchService.startConfirmed(activity, batchId, token, removeBackupAfterApply).whenComplete((result, failure) -> {
                     SOURCE_MUTATIONS.finish(mutationId);
                     if (failure != null) call.reject("The batch could not finish. Check saved batches and write records before trying again.");
                     else call.resolve(result);

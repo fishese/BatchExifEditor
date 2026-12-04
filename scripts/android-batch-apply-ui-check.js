@@ -135,17 +135,17 @@ async function checkMutation(kind, cold = false) {
     return value?.kind === ${JSON.stringify(kind)} && value.settled === true
       && value.fallback === false && ${sameUris('value.uris')} && ${sameUris('saved?.needsRescan')};
   })()`;
-  await waitFor(`${matches} && ${rescanPanel} && (${button('Create review snapshot')})?.disabled === true
+  await waitFor(`${matches} && ${rescanPanel} && (${button('Preview changes & continue')})?.disabled === true
       && !(${button('Recheck sources')})${cold ? ` && ${enabled(resumeButton)} && !(${visiblePhotoCount})` : ''}`,
     `Expected a settled ${kind} marker, durable rescan lock, and unavailable preview${cold ? ' after cold restart' : ''}`);
 }
 async function checkPreview(time) {
   if (phoneTree) await checkSelected();
   else await waitFor(visiblePhotos, 'The selected synthetic documents did not appear');
-  await click('Create review snapshot');
+  await click('Preview changes & continue');
   const text = JSON.stringify(`Current capture time: ${time}.123`);
   if (phoneTree) {
-    const review = `(${button('Create review snapshot')}).closest('section')`;
+    const review = `(${button('Preview changes & continue')}).closest('section')`;
     const next = `[...(${review}).querySelectorAll('[aria-label="Review pages"] button')].find(b => b.textContent === 'Next')`;
     const remaining = new Set(allFixtureNames);
     await waitFor(enabled('Recheck sources'), 'The folder review snapshot did not appear');
@@ -176,7 +176,7 @@ async function checkPreview(time) {
 async function rescanAndPreview(time) {
   await click(rescanButton);
   await waitFor(`!(${rescanPanel}) && (${marker}) === null && (${batch})?.needsRescan?.length === 0
-      && ${uris}.every(uri => (${batch})?.moves?.[uri] === '') && ${enabled('Create review snapshot')}`,
+      && ${uris}.every(uri => (${batch})?.moves?.[uri] === '') && ${enabled('Preview changes & continue')}`,
     'A fresh scan must clear the durable lock and leave the synthetic photo unassigned');
   await checkPreview(time);
 }

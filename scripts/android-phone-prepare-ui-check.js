@@ -61,7 +61,7 @@ async function set(text, value, root) {
 }
 const saved = "JSON.parse(localStorage.getItem('pme.batch.v1'))";
 const session = "JSON.parse(localStorage.getItem('pme.sessions.v1') || '[]')";
-const review = `(${button('Create review snapshot')}).closest('section')`;
+const review = `(${button('Preview changes & continue')}).closest('section')`;
 const privatePanel = `(${button('Refresh saved drafts')}).closest('section')`;
 const inventory = `[...(${privatePanel}).querySelectorAll('li')].filter(r=>[...r.querySelectorAll('button')].some(b=>b.textContent==='Remove private copies'))`;
 try {
@@ -120,7 +120,7 @@ try {
   await evaluate(`(${confirmation}).click()`);
   await click('Resolve photo offsets');
   await wait(`(${button('Resolve photo offsets')})?.disabled===false && document.querySelector('[aria-label="Selected photo details"]')?.textContent.includes('Site offset (Asia/Singapore): UTC+08:00.')`, 'Offsets did not resolve');
-  await click('Create review snapshot');
+  await click('Preview changes & continue');
   await set('Show photos', 'assigned');
   await wait(`(${review}).querySelectorAll('li').length===2 && ${JSON.stringify(names.slice(0, 2))}.every(name=>[...(${review}).querySelectorAll('li strong')].some(s=>s.textContent===name))`, 'Snapshot must assign exactly the two named photos');
   await check(onlyTwo, 'Unexpected folder assignments before fingerprinting');

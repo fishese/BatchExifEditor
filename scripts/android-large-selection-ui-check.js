@@ -48,7 +48,7 @@ try {
   await waitFor(`!!(${detail})?.textContent.includes('p204.jpg')`);
   await evaluate(`(() => { const select=[...(${detail}).querySelectorAll('label')].find(l=>l.textContent.trim().startsWith('Assignment')).querySelector('select'); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value').set.call(select,''); select.dispatchEvent(new Event('change',{bubbles:true})); })()`);
   await waitFor(`!![...document.querySelectorAll('details.photo-group')].find(e=>e.querySelector('summary').textContent.includes('Unassigned · 1') && e.textContent.includes('p204.jpg'))`);
-  await evaluate("[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Create review snapshot').click()");
+  await evaluate("[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Preview changes & continue').click()");
   const review = `[...document.querySelectorAll('section.panel')].find(e=>e.querySelector('h2')?.textContent==='Review changes')`;
   await waitFor(`(${review}).textContent.includes('205 photo(s)') && (${review}).querySelectorAll('ul.sessions > li').length===100`);
   await evaluate(`([...(${review}).querySelector('[aria-label="Review pages"]').querySelectorAll('button')].find(b=>b.textContent.trim()==='Next')).click()`);

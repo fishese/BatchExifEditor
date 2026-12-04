@@ -40,8 +40,8 @@ final class PrivateDraftWorkflow {
         if (!plan.sourceName.equals(source.name())) throw new IOException("Photo name changed or unavailable");
     }
     static long requiredBytes(long sourceSize) {
-        if (sourceSize < 1 || sourceSize > (Long.MAX_VALUE - OVERHEAD) / 4) throw new IllegalArgumentException("Invalid photo size");
-        return sourceSize * 4 + OVERHEAD;
+        if (sourceSize < 1 || sourceSize > (Long.MAX_VALUE - OVERHEAD) / 3) throw new IllegalArgumentException("Invalid photo size");
+        return sourceSize * 3 + OVERHEAD;
     }
     PreparedDraftReview prepare(BackupPlanStore.Plan plan, OriginalBackupPreparer.Source source, CaptureTimePlan time,
                                 GpsDraft gps, String description, String jobId, long availableBytes) throws Exception {
@@ -157,31 +157,35 @@ final class PrivateDraftWorkflow {
         if (confirmed == null || confirmed.sha256 == null || !confirmed.sha256.matches("[a-f0-9]{64}"))
             throw new IllegalArgumentException("Confirmed photo observation required");
         try (EditJournalStore.OperationGuard operation = journals.acquireOperation(); EditJournalStore.Guard guard = journals.acquire(id)) {
-            DraftPreparationCheck held = () -> EditJournalStore.requirePhotoOperation(root, id, operation, guard);
-            held.check();
-            journals.requireNoTimestampEvidence(operation);
-            journals.syncForEffect(operation);
-            PreparedDraftReview review = reviews.readForCleanup(id);
-            EditJournalStore.State state = journals.read(guard, review).last();
-            if (state != confirmed.state || !(state == EditJournalStore.State.COMMITTED || state == EditJournalStore.State.COMMITTED_CLEANUP_STARTED))
-                throw new IOException("Cleanup state changed");
-            if (confirmed.size != review.stagedSize || !review.stagedSha256.equals(confirmed.sha256))
-                throw new IOException("Edited photo differs from the verified result");
-            if (state == EditJournalStore.State.COMMITTED && !review.matchesBackup()) throw new IOException("Backup requires review");
-            verifyEditedForCleanup(review, source, held);
-            if (state == EditJournalStore.State.COMMITTED) {
-                held.check();
-                committedHistory.record(operation, guard, review);
-                held.check();
-                journals.append(operation, guard, review, EditJournalStore.State.COMMITTED_CLEANUP_STARTED);
-            } else {
-                committedHistory.requireIndexForCleanupResume(operation, guard, review);
-            }
-            verifyEditedForCleanup(review, source, held);
-            PrivateDraftInventory.discardResolvedCopies(root, id, operation, guard);
-            held.check();
-            journals.append(operation, guard, review, EditJournalStore.State.COMMITTED_CLEANED);
+            cleanupCommittedWithinOperation(operation, guard, id, source, confirmed);
         }
+    }
+    void cleanupCommittedWithinOperation(EditJournalStore.OperationGuard operation, EditJournalStore.Guard guard,
+                                         String id, OriginalBackupPreparer.Source source, PhotoWriteRecovery.Observation confirmed) throws Exception {
+        DraftPreparationCheck held = () -> EditJournalStore.requirePhotoOperation(root, id, operation, guard);
+        held.check();
+        journals.requireNoTimestampEvidence(operation);
+        journals.syncForEffect(operation);
+        PreparedDraftReview review = reviews.readForCleanup(id);
+        EditJournalStore.State state = journals.read(guard, review).last();
+        if (state != confirmed.state || !(state == EditJournalStore.State.COMMITTED || state == EditJournalStore.State.COMMITTED_CLEANUP_STARTED))
+            throw new IOException("Cleanup state changed");
+        if (confirmed.size != review.stagedSize || !review.stagedSha256.equals(confirmed.sha256))
+            throw new IOException("Edited photo differs from the verified result");
+        if (state == EditJournalStore.State.COMMITTED && !review.matchesBackup()) throw new IOException("Backup requires review");
+        verifyEditedForCleanup(review, source, held);
+        if (state == EditJournalStore.State.COMMITTED) {
+            held.check();
+            committedHistory.record(operation, guard, review);
+            held.check();
+            journals.append(operation, guard, review, EditJournalStore.State.COMMITTED_CLEANUP_STARTED);
+        } else {
+            committedHistory.requireIndexForCleanupResume(operation, guard, review);
+        }
+        verifyEditedForCleanup(review, source, held);
+        PrivateDraftInventory.discardResolvedCopies(root, id, operation, guard);
+        held.check();
+        journals.append(operation, guard, review, EditJournalStore.State.COMMITTED_CLEANED);
     }
     void discard(String id, OriginalBackupPreparer.Source source) throws Exception {
         if (id == null || !id.matches("[a-f0-9]{32}")) throw new IllegalArgumentException("Invalid draft ID");

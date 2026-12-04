@@ -33,9 +33,12 @@ final class ConfirmedBatchExecutor {
         }
     }
     static final class Reviewed {
-        final PreparedDraftReview review; final boolean committed, completedNoChange;
+        final PreparedDraftReview review; final boolean committed, completedNoChange, backupCleaned;
         Reviewed(PreparedDraftReview review, boolean committed, boolean completedNoChange) {
-            this.review = review; this.committed = committed; this.completedNoChange = completedNoChange;
+            this(review, committed, completedNoChange, false);
+        }
+        Reviewed(PreparedDraftReview review, boolean committed, boolean completedNoChange, boolean backupCleaned) {
+            this.review = review; this.committed = committed; this.completedNoChange = completedNoChange; this.backupCleaned = backupCleaned;
         }
     }
     static final class Reopened {
@@ -106,7 +109,7 @@ final class ConfirmedBatchExecutor {
                 journals.requireOperation(operation);
                 try (EditJournalStore.Guard guard = journals.acquire(entry.reviewId)) {
                     stage = BatchStopReason.DRAFT_UNVERIFIED;
-                    PreparedDraftReview review = reviews.read(entry.reviewId);
+                    PreparedDraftReview review = reviews.readForCleanup(entry.reviewId);
                     if (!entry.reviewToken.equals(SafePhotoWriter.confirmationToken(review))) throw new IOException("Confirmed draft changed");
                     stage = BatchStopReason.SOURCE_UNVERIFIED;
                     journals.requireNoTimestampEvidence(operation);
@@ -124,19 +127,29 @@ final class ConfirmedBatchExecutor {
                     boolean evidence = journals.hasEvidence(entry.reviewId);
                     if (journals.hasPartial(entry.reviewId)) throw new IOException("Photo write record needs recovery");
                     EditJournalStore.State last = journals.read(guard, review).last();
+                    boolean committedState = last == EditJournalStore.State.COMMITTED || last == EditJournalStore.State.COMMITTED_CLEANED;
+                    if (last == EditJournalStore.State.COMMITTED) {
+                        stage = BatchStopReason.DRAFT_UNVERIFIED;
+                        if (!review.matchesBackup()) throw new IOException("Backup requires review");
+                        stage = BatchStopReason.WRITE_RECORD_REVIEW;
+                    } else if (last != EditJournalStore.State.COMMITTED_CLEANED) {
+                        stage = BatchStopReason.DRAFT_UNVERIFIED;
+                        if (!review.matchesPrivateCopies()) throw new IOException("Draft or backup requires review");
+                        stage = BatchStopReason.WRITE_RECORD_REVIEW;
+                    }
                     BatchOutcomeStore.Status saved = outcomes.read(plan, entry);
-                    if (saved == BatchOutcomeStore.Status.COMMITTED && last != EditJournalStore.State.COMMITTED)
+                    if (saved == BatchOutcomeStore.Status.COMMITTED && !committedState)
                         throw new IOException("Saved batch outcome differs from photo journal");
                     if (saved == BatchOutcomeStore.Status.NO_CHANGE && (evidence || review.status != StagedDescriptionVerifier.Status.NO_CHANGE))
                         throw new IOException("Saved batch outcome differs from photo review");
-                    if (evidence && last != EditJournalStore.State.COMMITTED) throw new IOException("Photo write record needs recovery");
+                    if (evidence && !committedState) throw new IOException("Photo write record needs recovery");
                     stage = BatchStopReason.SOURCE_UNVERIFIED;
                     DraftPreparationCheck held = () -> journals.requireOperation(operation);
                     held.check();
-                    if (last == EditJournalStore.State.COMMITTED) verifyCommitted(review, resolved.source, held);
+                    if (committedState) verifyCommitted(review, resolved.source, held);
                     else OriginalBackupPreparer.recheck(review.source, resolved.source, held);
                     journals.requireNoTimestampEvidence(operation);
-                    checked.add(new Checked(entry, resolved, new Reviewed(review, last == EditJournalStore.State.COMMITTED, saved == BatchOutcomeStore.Status.NO_CHANGE)));
+                    checked.add(new Checked(entry, resolved, new Reviewed(review, committedState, saved == BatchOutcomeStore.Status.NO_CHANGE, last == EditJournalStore.State.COMMITTED_CLEANED)));
                 }
             } catch (InterruptedException | LegacyTimestampQuarantine.Blocked stopped) {
                 throw stopped;
@@ -236,11 +249,19 @@ final class ConfirmedBatchExecutor {
                         verifiedPhotoResult = true;
                     }
                     journals.requireNoTimestampEvidence(operation);
-                    if (status == Status.COMMITTED || status == Status.ALREADY_COMMITTED) committedHistory.record(operation, item.entry.reviewId);
+                    if ((status == Status.COMMITTED || status == Status.ALREADY_COMMITTED) && !item.reviewed.backupCleaned)
+                        committedHistory.record(operation, item.entry.reviewId);
                     journals.requireNoTimestampEvidence(operation);
                     outcomes.record(plan, item.entry,
                         status == Status.NO_CHANGE ? BatchOutcomeStore.Status.NO_CHANGE : BatchOutcomeStore.Status.COMMITTED, held);
                     journals.requireNoTimestampEvidence(operation);
+                    if ((status == Status.COMMITTED || status == Status.ALREADY_COMMITTED) && !item.reviewed.backupCleaned) {
+                        try (EditJournalStore.Guard guard = journals.acquire(item.entry.reviewId)) {
+                            PrivateDraftInventory.discardStagedCopies(committedHistory.root(), item.entry.reviewId, operation, guard);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt(); throw interrupted;
+                        } catch (Exception ignored) { /* Staged draft cleanup is best-effort; committed edit and backup remain intact. */ }
+                    }
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt(); throw interrupted;
                 } catch (LegacyTimestampQuarantine.Blocked blocked) {

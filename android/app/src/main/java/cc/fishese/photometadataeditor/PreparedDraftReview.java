@@ -82,9 +82,10 @@ final class PreparedDraftReview {
         if (!matchesBackup()) return false;
         try {
             Path reference = directory.resolve(source.id + ".reference.jpg");
+            if (Files.exists(reference, LinkOption.NOFOLLOW_LINKS)
+                && !source.sha256.equals(VerifiedBackupStore.digest(reference, source.size))) return false;
             Path staged = directory.resolve(source.id + ".description.jpg");
-            return source.sha256.equals(VerifiedBackupStore.digest(reference, source.size))
-                && stagedSha256.equals(VerifiedBackupStore.digest(staged, stagedSize))
+            return stagedSha256.equals(VerifiedBackupStore.digest(staged, stagedSize))
                 && matchesBackup();
         } catch (IOException invalid) {
             return false;

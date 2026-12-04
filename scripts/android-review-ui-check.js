@@ -45,7 +45,7 @@ try {
     }
   }
   if (process.env.PME_UI_REVIEW === '1') {
-    await evaluate("[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Create review snapshot')?.click()");
+    await evaluate("[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Preview changes & continue')?.click()");
     await new Promise(resolve => setTimeout(resolve, 250));
     await evaluate("[...document.querySelectorAll('button')].find(b=>b.textContent.trim()==='Check original photo access')?.click()");
     for (let i = 0; i < 60; i++) {
