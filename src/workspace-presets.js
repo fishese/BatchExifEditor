@@ -48,6 +48,7 @@ function sanitizeBatch(batch) {
     renameEnabled: batch.renameEnabled === true,
     mtimeEnabled: batch.mtimeEnabled === true,
     matchingMode: ['sequence', 'clock'].includes(batch.matchingMode) ? batch.matchingMode : 'sequence',
+    timeAlignMode: ['dive-start', 'clock-offset'].includes(batch.timeAlignMode) ? batch.timeAlignMode : 'dive-start',
     batchGap: typeof batch.batchGap === 'string' ? batch.batchGap : '',
   };
 }

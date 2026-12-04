@@ -24,6 +24,15 @@ button:disabled{opacity:.52;cursor:not-allowed}
 .review-cta{padding:9px 16px;font-size:.92rem;font-weight:700;box-shadow:0 3px 10px #176c672e}
 .review-details{margin-top:8px;padding:7px 10px;background:#f5faf8;border:1px solid #dce9e6;border-radius:9px}
 .review-details summary{cursor:pointer;font-weight:650;font-size:.84rem;color:#184b4b}
+.advanced-options{margin-top:8px;padding:7px 10px;background:#f5faf8;border:1px solid #dce9e6;border-radius:9px}
+.advanced-options>summary{cursor:pointer;font-weight:650;font-size:.83rem;color:#184b4b}
+.advanced-options .form{margin-top:8px;padding:8px 10px}
+.quick-summary{display:flex;flex-wrap:wrap;gap:6px 12px;margin:6px 0 8px;padding:7px 10px;background:#eef7f5;border-radius:8px;font-size:.81rem;color:#174745}
+.quick-summary span strong{color:#103937}
+.reviewed-batch-card{margin-top:10px;padding:11px 12px;background:#eef8f5;border:1.5px solid #176c67;border-radius:11px}
+.reviewed-batch-card h3{margin-top:0;color:#103e3b}
+.reviewed-batch-card details{margin:6px 0}
+.reviewed-batch-card details>summary{cursor:pointer;font-weight:650;font-size:.83rem;color:#184b4b}
 .issue-box{margin-top:8px;padding:9px 11px;background:#fff8e9;border:1px solid #e6d19e;border-radius:9px;display:grid;gap:6px}
 .issue-box strong{font-size:.85rem;color:#6c4f11}
 .issue-box p{margin:0;color:#5d4d27}

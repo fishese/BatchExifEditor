@@ -47,7 +47,7 @@ function mockBridge() {
   };
   window.Capacitor = {
     PluginHeaders: [{ name: 'PhotoBrowser', methods: [
-      ...Object.keys(responses), 'readSharedImport', 'readSessionJson', 'writeAvailability', 'removeListener', 'cancelOriginalAccess', 'reopenDraftReview',
+      ...Object.keys(responses), 'readSharedImport', 'readSessionJson', 'writeAvailability', 'removeListener', 'cancelOriginalAccess', 'reopenDraftReview', 'prepareBatchReview',
     ].map(name => ({ name, rtype: 'promise' })) }],
     nativePromise: async (plugin, name, options) => {
       if (name === 'listDraftReviews' && window.syntheticSavedDrafts) return { items: window.syntheticSavedDrafts };
@@ -60,7 +60,15 @@ function mockBridge() {
       }
       if (name === 'prepareDraftReview') {
         window.syntheticDrafts.push(options);
-        return { status: 'NO_CHANGE', corrected: options.expectedCorrected, offset: '+00:00', warnings: [] };
+        const reviewId = String(window.syntheticDrafts.length).padStart(32, '0');
+        return { reviewId, name: options.name, status: 'NO_CHANGE', original: options.original, corrected: options.expectedCorrected, zone: options.zone, offset: '+00:00', stagedSize: 2048, gpsAction: options.gpsAction, warnings: [] };
+      }
+      if (name === 'prepareBatchReview') {
+        return {
+          batchId: 'b'.repeat(32),
+          reviewToken: 't'.repeat(64),
+          items: options.reviewIds.map((reviewId, i) => ({ reviewId, name: `photo-${i + 1}.jpg`, status: 'MATCHES_DRAFT', original: '2024:01:01 09:00:00', corrected: '2024:01:01 09:00:00', zone: 'UTC', offset: '+00:00', stagedSize: 2048, gpsAction: 'keep', warnings: [] })),
+        };
       }
       return responses[name] ?? {};
     },
@@ -111,7 +119,7 @@ async function waitFor(expression) {
     if (await evaluate(expression)) return;
     await delay(50);
   }
-  const diagnostic = await evaluate(`JSON.stringify({ runtime: window.syntheticPageError, alerts: [...document.querySelectorAll('[role="alert"]')].map(alert => alert.textContent) })`);
+  const diagnostic = await evaluate(`JSON.stringify({ runtime: window.syntheticPageError, alerts: [...document.querySelectorAll('[role="alert"]')].map(alert => alert.textContent), statuses: [...document.querySelectorAll('[role="status"]')].map(el => el.textContent), drafts: window.syntheticDrafts.length, prepBtn: [...document.querySelectorAll('button')].filter(b=>b.textContent.includes('Prepare')).map(b=>[b.textContent.trim(), b.disabled]) })`);
   throw new Error('Timed out waiting for: ' + expression + '\n' + diagnostic);
 }
 const button = text => `[...document.querySelectorAll('button')].find(button => button.textContent.trim() === ${JSON.stringify(text)})`;
@@ -167,7 +175,7 @@ try {
 
   await delay(150);
   await evaluate(`(${button('Preview changes & continue')}).click()`);
-  await waitFor(`(${review}).textContent.includes('2 photo(s)')`);
+  await waitFor(`!!(${button('Recheck sources')})`);
   await center('First dive');
   const swipeStart = await position(tile('first'));
   swipeStart.x -= 24;
@@ -200,7 +208,7 @@ try {
   await touch('touchMove', target);
   await waitFor(`(${group('Second dive')}).hasAttribute('data-drop-active')`);
   await touch('touchEnd');
-  await waitFor(`${containsPhoto('Second dive', 'first')} && !(${review}).textContent.includes('2 photo(s)')`);
+  await waitFor(`${containsPhoto('Second dive', 'first')} && !(${button('Recheck sources')})`);
   assert.equal(await evaluate(`!!${detail}`), false);
   assert.equal(await evaluate(containsPhoto('First dive', 'second')), true);
   await evaluate(`(${undo}).click()`);
@@ -239,8 +247,9 @@ try {
   await delay(150);
   await evaluate(`(${button('Preview changes & continue')}).click()`);
   await waitFor(`!!(${button('Recheck sources')})`);
-  assert.equal(await evaluate(`(${button('Preview changes & continue')}).classList.contains('primary')`), true);
+  assert.equal(await evaluate(`(${button('Prepare & Review 2 photo(s)')}).classList.contains('primary')`), true);
   assert.equal(await evaluate(`document.querySelector('.review-details')?.open`), false);
+  assert.equal(await evaluate(`document.querySelector('.advanced-options')?.open`), false);
   assert.equal(await evaluate(`(${review}).textContent.includes('three copies')`), true);
   await evaluate(`(${button('Recheck sources')}).click()`);
   await waitFor(`(${assignment}).disabled && !${handle('first')}`);
@@ -392,7 +401,10 @@ try {
   await waitFor(`${containsPhoto('First dive', 'first')} && (${override(0)}).value === '60'`);
   assert.equal(await evaluate(`JSON.parse(localStorage.getItem('pme.batch.v1')).moves['content://pme-synthetic/first']`),
     await evaluate(`(${group('First dive')}).dataset.photoGroup`));
-  console.log('Session clocks, per-photo draft payloads, undo and redo across clocks, batch draft checks, compact row layout, and saved session sets passed.');
+  // Verify one-tap Prepare & Review pipeline runs access -> drafts -> batch review cleanly.
+  await evaluate(`(${button('Prepare & Review 2 photo(s)')}).click()`);
+  await waitFor(`document.body.textContent.includes('Ready to apply · 2 photo(s)')`);
+  console.log('Session clocks, per-photo draft payloads, undo and redo across clocks, batch draft checks, compact row layout, saved session sets, and one-tap Prepare & Review passed.');
 } finally {
   clearTimeout(timeout);
   browser.kill();

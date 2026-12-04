@@ -1,5 +1,16 @@
 # M0a status — updated 2026-12-04
 
+## Default dive-start relative time alignment and streamlined one-tap Prepare & Review flow — 2026-12-04
+
+Following dogfooding feedback on version 12 requesting a simpler default apply workflow and dive-start-anchored relative timestamps:
+- **Default dive-start relative time alignment (`src/dive-time-alignment.js`)**: For each assigned dive session with a start time, the default mode (`timeAlignMode = 'dive-start'`) anchors the earliest photo assigned to that dive to the dive's start time (resolved in the active dive-site timezone or device timezone default for UTC dives) and shifts every other photo in that dive by the same integer-second offset—preserving exact relative intervals and subseconds (e.g. `2010-01-01 13:00 / 13:22 / 14:02` assigned to a `2025-12-03 10:00` dive become `2025-12-03 10:00 / 10:22 / 11:02`). Explicit per-session camera clock overrides still take precedence, and the previous **Keep camera time of day (date shift + clock error)** mode remains available under collapsible options.
+- **Streamlined two-tap Apply with collapsible manual controls (`web/main.jsx`)**:
+  - **Photos** collapses alignment, grouping, clock, and timezone confirmation controls inside `<details class="advanced-options">` so grouped thumbnails sit immediately up front.
+  - **Review changes** shows a compact summary strip (assigned count, time mode, active timezone), inline dive-site timezone + GPS policy + opt-in missing-EXIF and post-Apply backup-cleanup toggles, and a prominent primary **`Prepare & Review N photo(s)`** CTA that runs snapshot creation → original-byte fingerprinting → verified draft preparation → batch review automatically with live 3-step progress and Stop, presenting a highlighted **Ready to apply** card with **`Apply reviewed edits`** (preserving explicit user confirmation before any original photo is written).
+  - Detailed per-photo review, original-access fingerprints, and saved drafts/backups/recovery stay 1 tap away inside collapsible `<details>` drawers, and **Saved drafts & backups** adds one-tap **`Remove incomplete preparations`** bulk cleanup.
+
+All 163 JavaScript tests, 114 Android host tests, and repeated headless Chromium UI checks (including the end-to-end mocked `Prepare & Review` pipeline) passed; signed non-debuggable internal candidate version code 13 (`1.0-exif-internal.12`) was built, verified and installed over version 12 on the phone.
+
 ## Automatic device-timezone default, inline DST resolver, and missing-EXIF dismissal — 2026-12-04
 
 Following dogfooding feedback on version 10 where photos failed draft preparation with `"Confirm the site timezone and resolve any repeated time"` when no timezone was saved, two workflow gaps were addressed on `master`:
