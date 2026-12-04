@@ -47,9 +47,11 @@ function mockBridge() {
   };
   window.Capacitor = {
     PluginHeaders: [{ name: 'PhotoBrowser', methods: [
-      ...Object.keys(responses), 'readSharedImport', 'readSessionJson', 'writeAvailability', 'removeListener', 'cancelOriginalAccess',
+      ...Object.keys(responses), 'readSharedImport', 'readSessionJson', 'writeAvailability', 'removeListener', 'cancelOriginalAccess', 'reopenDraftReview',
     ].map(name => ({ name, rtype: 'promise' })) }],
     nativePromise: async (plugin, name, options) => {
+      if (name === 'listDraftReviews' && window.syntheticSavedDrafts) return { items: window.syntheticSavedDrafts };
+      if (name === 'reopenDraftReview') return { reviewId: options.reviewId, name: options.uri.split('/').pop() + '.jpg', status: 'MATCHES_DRAFT', original: '2024:01:01 09:00:00', corrected: '2024:01:01 08:59:00', zone: 'UTC', offset: '+00:00', stagedSize: 2048, gpsAction: 'keep', warnings: [] };
       if (name === 'checkOriginalAccess') return { results: options.sources.map(source => ({ uri: source.uri, state: 'original bytes fingerprinted', sha256: 'a'.repeat(64) })) };
       if (name === 'resolveWallTime') {
         window.syntheticResolutions.push(options.wallTime);
@@ -342,11 +344,29 @@ try {
   await waitFor(`${containsPhoto('Unassigned', 'second')} && !(${undo}).disabled`);
   await evaluate(`(${undo}).click()`);
   await waitFor(`${containsPhoto('First dive', 'second')} && !(${redo}).disabled`);
+  await evaluate(`(() => {
+    const buttons = document.querySelectorAll('.sessions li:nth-child(2) button');
+    buttons[buttons.length - 2].click();
+  })()`);
+  await waitFor(`!!document.querySelector('#session-editor')`);
   await evaluate(`window.confirm = () => true; document.querySelector('.sessions li:nth-child(2) button:last-child').click()`);
-  await waitFor(`${containsPhoto('Unassigned', 'first')} && !(${override(1)})`);
+  await waitFor(`${containsPhoto('Unassigned', 'first')} && !(${override(1)}) && !document.querySelector('#session-editor')`);
   assert.equal(await evaluate(historyEmpty), true);
   assert.deepEqual(await evaluate(`Object.values(JSON.parse(localStorage.getItem('pme.batch.v1')).sessionClockOverrides).map(entry => entry.value)`), ['60']);
-  console.log('Session clocks, per-photo draft payloads, undo and redo across clocks, and history cleared by rescan or session removal passed.');
+  await updateInput(input('Camera clock error in seconds'), '');
+  await waitFor(`(${input('Camera clock error in seconds')}).getAttribute('aria-invalid') === 'true'`);
+  await updateInput(input('Camera clock error in seconds'), '0');
+  await waitFor(`(${input('Camera clock error in seconds')}).getAttribute('aria-invalid') === 'false'`);
+  await evaluate(`window.syntheticSavedDrafts = ['first', 'second'].map((name, i) => ({ reviewId: String(i + 1).padStart(32, '0'), name: name + '.jpg', uri: 'content://pme-synthetic/' + name, bytes: 2048, hasBackupFile: true, backupBytes: 1024, hasReview: true, suspicious: false, journalEvidence: false }))`);
+  await evaluate(`(${button('Refresh saved drafts')}).click()`);
+  await waitFor(`!!(${button('Check all saved drafts (2)')}) && document.body.textContent.includes('1024 bytes (1.0 KiB)')`);
+  await evaluate(`(${button('Check all saved drafts (2)')}).click()`);
+  await waitFor(`!!(${button('Select all checked (2)')})`);
+  await evaluate(`(${button('Select all checked (2)')}).click()`);
+  await waitFor(`!!(${button('Clear selection (2)')}) && !(${button('Review selected drafts')}).disabled`);
+  await evaluate(`(${button('Clear selection (2)')}).click()`);
+  await waitFor(`!(${button('Clear selection (2)')}) && (${button('Review selected drafts')}).disabled`);
+  console.log('Session clocks, per-photo draft payloads, undo and redo across clocks, batch draft checks, and history cleared by rescan or session removal passed.');
 } finally {
   clearTimeout(timeout);
   browser.kill();

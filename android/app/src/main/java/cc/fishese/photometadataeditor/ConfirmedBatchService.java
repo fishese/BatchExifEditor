@@ -109,7 +109,7 @@ public final class ConfirmedBatchService extends Service {
         else startForeground(NOTIFICATION, value);
     }
     private Notification idleNotification() {
-        return new NotificationCompat.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.ic_menu_edit)
+        return new NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_stat_photo_edit)
             .setContentTitle("Photo edit status").setContentText("No active confirmed edit. Check saved batches.")
             .setOnlyAlertOnce(true).build();
     }
@@ -163,7 +163,7 @@ public final class ConfirmedBatchService extends Service {
         Session session = owned;
         PendingIntent open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         PendingIntent stop = PendingIntent.getService(this, 1, new Intent(this, ConfirmedBatchService.class).setAction(STOP).putExtra("launch", session.launchId), PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        return new NotificationCompat.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.ic_menu_edit)
+        return new NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_stat_photo_edit)
             .setContentTitle("Editing reviewed photos")
             .setContentText(session.stop ? "Stopping after the current photo" : session.total == 0 ? "Checking reviewed photos" : "Finished " + session.completed + " of " + session.total + " photos")
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)

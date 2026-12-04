@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="512" height="512">
+  <defs>
+    <linearGradient id="oceanBg" x1="0" y1="0" x2="108" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B2F38"/>
+      <stop offset="52%" stop-color="#145E63"/>
+      <stop offset="100%" stop-color="#1D877D"/>
+    </linearGradient>
+    <linearGradient id="sunRay" x1="18" y1="0" x2="72" y2="76" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9FF5EC" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#9FF5EC" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="lensFill" x1="39" y1="43" x2="63" y2="67" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0A2B33"/>
+      <stop offset="100%" stop-color="#155D63"/>
+    </linearGradient>
+    <linearGradient id="pinFill" x1="64" y1="53" x2="82" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFD066"/>
+      <stop offset="100%" stop-color="#EE8722"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded app tile for web / favicon -->
+  <rect x="0" y="0" width="108" height="108" rx="24" fill="url(#oceanBg)"/>
+  <path d="M12,0 L46,0 L84,78 L34,78 Z" fill="url(#sunRay)"/>
+  <path d="M0,76 C24,69 44,83 68,76 C84,71 97,73 108,77 L108,108 L0,108 Z" fill="#08242B" fill-opacity="0.28"/>
+
+  <!-- Subtle shadow behind camera housing -->
+  <rect x="26" y="38" width="54" height="39" rx="9" fill="#061E24" fill-opacity="0.32"/>
+
+  <!-- Dive bubbles -->
+  <circle cx="77" cy="27.5" r="3.1" fill="#CFF7F2" fill-opacity="0.88"/>
+  <circle cx="83.5" cy="34.5" r="2" fill="#CFF7F2" fill-opacity="0.68"/>
+
+  <!-- Underwater camera housing -->
+  <path d="M37,30.5 C37,29.1 38.1,28 39.5,28 L49.5,28 C50.9,28 52,29.1 52,30.5 L54,35 L71,35 C75.97,35 80,39.03 80,44 L80,66 C80,70.97 75.97,75 71,75 L35,75 C30.03,75 26,70.97 26,66 L26,44 C26,39.03 30.03,35 35,35 Z" fill="#F4FBFA"/>
+  <rect x="65" y="30.5" width="9" height="3" rx="1.5" fill="#BEECE6"/>
+  <circle cx="33.5" cy="42.5" r="2.1" fill="#176C67"/>
+
+  <!-- Camera lens & capture-time dial -->
+  <circle cx="51" cy="55.5" r="15" fill="#CBECE8"/>
+  <circle cx="51" cy="55.5" r="12.2" fill="url(#lensFill)"/>
+  <path d="M40.5,58.5 Q45.75,55 51,58.5 T61.5,58.5" fill="none" stroke="#39B8AD" stroke-width="1.8" stroke-linecap="round" stroke-opacity="0.75"/>
+  <path d="M51,46.8 L51,55.5 L57.2,55.5" fill="none" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="51" cy="55.5" r="1.8" fill="#FFD066"/>
+
+  <!-- EXIF GPS pin badge -->
+  <path d="M74,51.5 C67.65,51.5 62.5,56.65 62.5,63 C62.5,70.9 74,81.2 74,81.2 C74,81.2 85.5,70.9 85.5,63 C85.5,56.65 80.35,51.5 74,51.5 Z" fill="url(#pinFill)" stroke="#0C353E" stroke-width="2.6" stroke-linejoin="round"/>
+  <circle cx="74" cy="62.8" r="4.1" fill="#0C353E"/>
+  <circle cx="74" cy="62.8" r="2.2" fill="#FFFDF7"/>
+</svg>

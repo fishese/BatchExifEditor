@@ -1,8 +1,11 @@
 package cc.fishese.photometadataeditor;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import org.junit.Test;
 
@@ -47,6 +50,38 @@ public class IptcEditConflictGuardTest {
         byte[] paddedResource = app13(0x0425, new byte[]{1});
         assertThrows(IOException.class,
             () -> IptcEditConflictGuard.check(Arrays.copyOf(paddedResource, paddedResource.length - 1), true, false));
+    }
+
+    @Test public void descriptionConflictGuardTreatsKeepAndReplaceGpsConsistentlyForApp13() throws Exception {
+        Path root = Files.createTempDirectory("pme-iptc-guard-");
+        Path photo = root.resolve("synthetic.jpg");
+        try {
+            byte[] locationOnly = app13(0x0404, new byte[]{0x1c, 2, 90, 0, 1, 'A'});
+            Files.write(photo, jpegWithApp13(locationOnly));
+            DescriptionConflictGuard.check(photo, null, false, true, false);
+            DescriptionConflictGuard.check(photo, null, false, true, true);
+
+            byte[] competingCaption = app13(0x0404, new byte[]{0x1c, 2, 120, 0, 1, 'A'});
+            Files.write(photo, jpegWithApp13(competingCaption));
+            assertThrows(IOException.class, () -> DescriptionConflictGuard.check(photo, null, true, false, false));
+            DescriptionConflictGuard.check(photo, null, false, true, false);
+
+            Files.write(photo, jpegWithApp13(new byte[]{1, 2, 3, 4}));
+            assertThrows(IOException.class, () -> DescriptionConflictGuard.check(photo, null, true, false, false));
+        } finally {
+            Files.deleteIfExists(photo);
+            Files.deleteIfExists(root);
+        }
+    }
+
+    private static byte[] jpegWithApp13(byte[] app13) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.write(0xff); out.write(0xd8);
+        int length = app13.length + 2;
+        out.write(0xff); out.write(0xed); out.write(length >> 8); out.write(length);
+        out.write(app13, 0, app13.length);
+        out.write(0xff); out.write(0xda);
+        return out.toByteArray();
     }
 
     private static byte[] app13(int id, byte[] data) {

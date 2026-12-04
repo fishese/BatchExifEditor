@@ -427,15 +427,15 @@ public class DescriptionStagePreparationInstrumentedTest {
                 Files.copy(f.stages.resolve(ID + ".description.jpg"), cache.resolve("pme-preservation-" + mode + "-after-" + id + ".jpg"));
             } finally { f.clean(); }
         }
-        // A valid but unsupported replacement field must block before editing.
-        Fixture altitude = new Fixture(input);
+        // A competing EXIF caption must still block before editing, while extra EXIF GPS fields are preserved.
+        Fixture conflictingCaption = new Fixture(input);
         try {
-            Path file = altitude.root.resolve("synthetic.jpg");
+            Path file = conflictingCaption.root.resolve("synthetic.jpg");
             ExifInterface editor = new ExifInterface(file.toString());
-            editor.setAttribute(ExifInterface.TAG_GPS_ALTITUDE, "12/1");
+            editor.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, "existing caption");
             editor.saveAttributes();
             assertRejectedUnchanged(Files.readAllBytes(file));
-        } finally { altitude.clean(); }
+        } finally { conflictingCaption.clean(); }
         // Corrupt only the TIFF root pointer; no invalid bytes are handed to a writer.
         byte[] invalid = input.clone();
         assertEquals('I', invalid[12]); assertEquals('I', invalid[13]);

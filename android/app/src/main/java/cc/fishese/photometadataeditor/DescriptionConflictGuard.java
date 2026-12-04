@@ -22,13 +22,7 @@ final class DescriptionConflictGuard {
         if (!description && !captureTime) return;
 
         try (InputStream input = Files.newInputStream(photo, LinkOption.NOFOLLOW_LINKS)) {
-            if (replaceGps) {
-                JpegSegmentInventory.inspect(input, description, captureTime);
-            } else {
-                for (String segment : JpegSegmentInventory.inspect(input)) {
-                    if (segment.startsWith("237:")) throw new IOException("IPTC metadata requires review");
-                }
-            }
+            JpegSegmentInventory.inspect(input, description, captureTime);
         }
     }
 

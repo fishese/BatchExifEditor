@@ -30,7 +30,13 @@ const PhotoBrowser = registerPlugin('PhotoBrowser');
 const gpsLabel = gps => gps ? `${gps.latitude.toFixed(6)}, ${gps.longitude.toFixed(6)}` : 'not available';
 const originalAccessLabel = state => ({ 'original bytes fingerprinted': 'Original bytes read and fingerprinted', 'permission required': 'Permission or photo access needed', 'source changed': 'Source changed; rescan before review', 'source unknown': 'Source details unavailable; rescan or choose it again', unsupported: 'Original-byte access is not supported for this photo', unavailable: 'Photo or original-byte access unavailable' })[state] || 'Not checked';
 const originalComparisonLabel = state => ({ matched: 'Bytes matched the previous fingerprint at recheck', changed: 'Bytes or source details changed; rescan before review', inconclusive: 'Could not compare this photo; check access and rescan' })[state] || '';
-const bytesLabel = value => Number.isSafeInteger(value) && value >= 0 ? `${value} bytes` : 'unavailable';
+const bytesLabel = value => {
+  if (!Number.isSafeInteger(value) || value < 0) return 'unavailable';
+  if (value < 1024) return `${value} bytes`;
+  const units = [[1024 ** 3, 'GiB'], [1024 ** 2, 'MiB'], [1024, 'KiB']];
+  const [scale, unit] = units.find(([size]) => value >= size);
+  return `${value} bytes (${(value / scale).toFixed(1)} ${unit})`;
+};
 const sumKnownBytes = (items, field) => items.reduce((total, item) => {
   const value = item[field];
   return total !== null && Number.isSafeInteger(value) && value >= 0 && total <= Number.MAX_SAFE_INTEGER - value ? total + value : null;
@@ -194,6 +200,7 @@ function App() {
   const draftStorageWarning = timestampEvidenceWarning(draftInventory);
   const [draftOutcomes, setDraftOutcomes] = useState({});
   const [localDraftWorking, setDraftWorking] = useState(false);
+  const [checkingAllDrafts, setCheckingAllDrafts] = useState(false);
   const [draftProgress, setDraftProgress] = useState(null);
   const [draftMessage, setDraftMessage] = useState('');
   const [draftReopened, setDraftReopened] = useState({});
@@ -536,8 +543,11 @@ function App() {
     if (!window.confirm('Remove this session from this device?')) return;
     if (!discardSessionClockOverride(session)) return;
     const key = sessionKey(session);
+    const duplicateKey = JSON.stringify([session.origin.sourceType, session.origin.recordId]);
     const updated = sessionsRef.current.filter(item => sessionKey(item) !== key);
     sessionsRef.current = updated; setSessions(updated);
+    if (editingKey === key) { setName(''); setStart(''); setDuration(''); setLatitude(''); setLongitude(''); setDescription(''); setManual(false); setEditingKey(null); }
+    setDuplicateReviews(old => old.filter(item => item.currentKey !== duplicateKey));
     replaceMoves(old => removeSessionAssignments(old, key));
     setZoneSuggestions(old => Object.fromEntries(Object.entries(old).filter(([id]) => id !== key)));
     setZoneConfirmations(old => Object.fromEntries(Object.entries(old).filter(([id]) => id !== key)));
@@ -824,6 +834,12 @@ function App() {
     setBatchSelection([]);
     setBatchReview(null);
     setDraftReopened({});
+  }
+  function updateBatchClock(value) {
+    if (scanning || draftOperationBusy()) return;
+    invalidateClockReview();
+    setOffset(value);
+    setAnchorClock(null);
   }
   function updateSessionClock(session, value) {
     if (scanning || draftOperationBusy()) return;
@@ -1194,6 +1210,42 @@ function App() {
     draftCancel.current = true;
     PhotoBrowser.cancelDraftReview().catch(() => {});
   }
+  const checkableDrafts = useMemo(() => draftItems.filter(item => !item.journalEvidence && item.hasReview && item.uri), [draftItems]);
+  const checkedDraftIds = useMemo(() => draftItems.filter(item => !item.journalEvidence && draftReopened[item.reviewId]?.result).map(item => item.reviewId), [draftItems, draftReopened]);
+  async function checkAllSavedDrafts() {
+    if (batchWritingRef.current || !Capacitor.isNativePlatform()) return;
+    const eligible = draftItems.filter(item => !item.journalEvidence && item.hasReview && item.uri);
+    if (!eligible.length) return;
+    await runDraftOperation(draftRunning, setDraftWorking, async () => {
+      const generation = draftGeneration.current;
+      draftCancel.current = false;
+      setCheckingAllDrafts(true);
+      setBatchReview(null); setBatchHistory(null); setDraftMessage('');
+      let ok = 0, failed = 0;
+      try {
+        for (const [index, item] of eligible.entries()) {
+          if (draftCancel.current || generation !== draftGeneration.current) break;
+          setDraftProgress({ current: index + 1, total: eligible.length });
+          try {
+            const result = await PhotoBrowser.reopenDraftReview({ reviewId: item.reviewId, uri: item.uri });
+            if (draftCancel.current || generation !== draftGeneration.current) break;
+            ok++;
+            setDraftReopened(old => ({ ...old, [item.reviewId]: { result } }));
+          } catch (e) {
+            if (draftCancel.current || generation !== draftGeneration.current) break;
+            failed++;
+            setBatchSelection(old => old.filter(id => id !== item.reviewId));
+            setDraftReopened(old => ({ ...old, [item.reviewId]: { error: e.message || 'Could not check draft.' } }));
+          }
+        }
+        if (draftCancel.current) setDraftMessage('Draft check stopped.');
+        else if (generation === draftGeneration.current) setDraftMessage(`Checked ${ok} draft(s)${failed ? `; ${failed} needed review` : ''}.`);
+      } finally {
+        setCheckingAllDrafts(false);
+        setDraftProgress(null);
+      }
+    });
+  }
   async function manageDraft(item, action) {
     if (batchWritingRef.current || !Capacitor.isNativePlatform()) return;
     await runDraftOperation(draftRunning, setDraftWorking, async () => {
@@ -1296,17 +1348,17 @@ function App() {
     }
   }
   return <main>
-    <header><div className="eyebrow">OFFLINE · {writeAvailable ? 'EXIF EDITOR' : 'EARLY PREVIEW'}</div><h1>Photo Metadata Editor</h1><p>{Capacitor.isNativePlatform() ? 'Bring your dive sessions and photos together, then review every change before editing.' : 'Preview dive sessions here. Photo selection and editing are available in the Android app.'}</p></header>
+    <header><div className="brand-head"><img src="/icon.svg" alt="" className="app-mark" width="52" height="52"/><div><div className="eyebrow">OFFLINE · {writeAvailable ? 'EXIF EDITOR' : 'EARLY PREVIEW'}</div><h1>Photo Metadata Editor</h1></div></div><p>{Capacitor.isNativePlatform() ? 'Bring your dive sessions and photos together, then review every change before editing.' : 'Preview dive sessions here. Photo selection and editing are available in the Android app.'}</p></header>
     {rescanRequired.size > 0 && <section className="panel" role="alert"><strong>Rescan required</strong><p>{rescanRequired.size} photo(s) changed or could not be verified. Rescan before creating another review; affected photos will remain unassigned for review.</p>{canRescanFolder && <button onClick={resumeFolder} disabled={scanning || updatingAccess}>Rescan current folder</button>}{canRescanPhotos && <button onClick={resumePhotos} disabled={scanning || updatingAccess}>Rescan selected photos</button>}{!canRescanFolder && !canRescanPhotos && <p>Select the photos or folder again to rescan.</p>}</section>}
     <section className="panel"><div className="section-head"><div><h2>Sessions</h2><p>Import DiveFrame data or add a session by hand.</p></div><span className="count">{sessions.length}</span></div>
-      <div className="actions">{Capacitor.isNativePlatform() ? <button className="primary" disabled={!!pendingImport || !!nativeImport} onClick={selectSessionJson}>Import session data</button> : <label className="button primary">Import session data<input type="file" accept="application/json,.json" disabled={!!pendingImport} onChange={importFile}/></label>}<button onClick={() => manual ? setManual(false) : beginSessionEdit()}>{manual ? 'Cancel' : 'Add session manually'}</button></div>
+      <div className="actions">{Capacitor.isNativePlatform() ? <button className="primary" disabled={!!pendingImport || !!nativeImport} onClick={selectSessionJson}>Import session data</button> : <label className="button primary">Import session data<input type="file" accept="application/json,.json" disabled={!!pendingImport} onChange={importFile}/></label>}<button onClick={() => { if (manual) { setManual(false); setEditingKey(null); setError(''); } else beginSessionEdit(); }}>{manual ? 'Cancel' : 'Add session manually'}</button></div>
       {nativeImport && !pendingImport?.nativeId && <p role="status">Session import pending. <button onClick={() => { if (!importSettling.current) { setNotice('Import cancelled.'); finishNativeImport(nativeImport.id); } }}>Cancel pending import</button></p>}
       {pendingImport && <div className="import-choice" role="region" aria-labelledby="import-choice-title"><strong id="import-choice-title">{sessions.length ? 'Replace existing sessions?' : 'Import sessions?'}</strong>{sessions.length > 0 && <p>Replace removes the current sessions, their local edits and manual photo assignments. Append keeps them and checks for duplicate dives.</p>}<div className="actions"><button className="primary" onClick={() => finishImportChoice('replace')}>{sessions.length ? 'Replace sessions' : 'Import sessions'}</button>{sessions.length > 0 && <button onClick={() => finishImportChoice('append')}>Append sessions</button>}<button onClick={() => finishImportChoice('cancel')}>Cancel</button></div></div>}
       {error && <p className="error" role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       {duplicateReviews.length > 0 && <div className="duplicate-reviews"><h3>Duplicate records</h3><p>Existing sessions are kept unless you choose to replace them.</p>{duplicateReviews.map(diff => <details key={diff.currentKey}><summary>{diff.incoming.site || 'Session'} · {diff.changes.length} difference(s){diff.locallyEdited ? ' · local edits' : ''}</summary>{diff.changes.length === 0 ? <p>No displayed field differences.</p> : <ul>{diff.changes.map(change => <li key={change.field}><strong>{change.field}</strong><br/>Current: {JSON.stringify(change.current)}<br/>Imported: {JSON.stringify(change.incoming)}</li>)}</ul>}<button onClick={() => replaceImported(diff)}>Replace with imported record</button></details>)}</div>}
       {manual && <form id="session-editor" onSubmit={saveSession} className="form"><label>Site or session name<input required value={name} onChange={e => setName(e.target.value)} maxLength="200"/></label><label>Local start time (optional)<input type="datetime-local" value={start} onChange={e => setStart(e.target.value)}/></label><label>Duration in minutes (optional)<input type="number" min="0" step="any" value={duration} onChange={e => setDuration(e.target.value)}/></label><label>Latitude (optional)<input type="number" step="any" value={latitude} onChange={e => setLatitude(e.target.value)}/></label><label>Longitude (optional)<input type="number" step="any" value={longitude} onChange={e => setLongitude(e.target.value)}/></label><label>Description (optional)<textarea value={description} onChange={e => setDescription(e.target.value)} maxLength="10000"/></label><button className="primary" type="submit">{editingKey ? 'Save local changes' : 'Add session'}</button></form>}
-      {sessions.length === 0 ? <div className="empty"><strong>No sessions yet</strong><span>Your imported data stays on this device.</span></div> : <ul className="sessions">{sessions.map((s, i) => <li key={`${s.origin.sourceId ?? 'manual'}-${s.origin.recordId}-${i}`}><div><strong>{s.site || `Session ${s.number ?? i + 1}`}</strong><span>{s.start.localWallTime || s.start.instantUTC || 'Start time unknown'}</span>{s.gpsWarning && !s.gps && <span>{s.gpsWarning}</span>}</div><span className="badge">{s.start.basis === 'local_unverified' ? 'Local time needs confirmation' : s.start.basis === 'unknown' ? 'Time needs review' : s.start.basis.replace('_', ' ')}</span><details className="session-zone"><summary>Session timezone {zoneForSession(s).source === 'session' ? zoneForSession(s).confirmed ? '· confirmed' : '· needs confirmation' : '· uses batch'}</summary><p>Enter a different IANA timezone for this session, or leave blank to use the batch setting. Confirmations must be renewed after a restart or relevant changes.</p><label>Session IANA timezone<input type="text" placeholder="Asia/Hong_Kong" value={typeof zoneSuggestions[sessionKey(s)] === 'string' ? zoneSuggestions[sessionKey(s)] : ''} onChange={e => setSessionZoneSuggestion(s, e.target.value)}/></label><label className="check"><input type="checkbox" disabled={typeof zoneSuggestions[sessionKey(s)] !== 'string' || !zoneSuggestions[sessionKey(s)].trim()} checked={zoneForSession(s).source === 'session' && zoneForSession(s).confirmed} onChange={e => setSessionZoneConfirmation(s, e.target.checked)}/> I confirm this timezone applies to this session.</label></details><button onClick={() => beginSessionEdit(s)}>Edit</button><button onClick={() => removeSession(s)}>Remove</button></li>)}</ul>}
+      {sessions.length === 0 ? <div className="empty"><strong>No sessions yet</strong><span>Your imported data stays on this device.</span></div> : <ul className="sessions">{sessions.map((s, i) => <li key={`${s.origin.sourceId ?? 'manual'}-${s.origin.recordId}-${i}`}><div><strong>{s.site || `Session ${s.number ?? i + 1}`}</strong><span>{s.start.localWallTime || s.start.instantUTC || 'Start time unknown'}{s.durationSeconds != null ? ` · ${Math.round(s.durationSeconds / 60)} min` : ''}</span>{s.gps ? <span>GPS: {gpsLabel(s.gps)}</span> : s.gpsWarning ? <span>{s.gpsWarning}</span> : null}{s.description && <span className="session-desc">{s.description.length > 90 ? `${s.description.slice(0, 90)}…` : s.description}</span>}</div><span className="badge">{s.start.basis === 'local_unverified' ? 'Local time needs confirmation' : s.start.basis === 'unknown' ? 'Time needs review' : s.start.basis.replace('_', ' ')}</span><details className="session-zone"><summary>Session timezone {zoneForSession(s).source === 'session' ? zoneForSession(s).confirmed ? '· confirmed' : '· needs confirmation' : '· uses batch'}</summary><p>Enter a different IANA timezone for this session, or leave blank to use the batch setting. Confirmations must be renewed after a restart or relevant changes.</p><label>Session IANA timezone<input type="text" placeholder="Asia/Hong_Kong" value={typeof zoneSuggestions[sessionKey(s)] === 'string' ? zoneSuggestions[sessionKey(s)] : ''} onChange={e => setSessionZoneSuggestion(s, e.target.value)}/></label><label className="check"><input type="checkbox" disabled={typeof zoneSuggestions[sessionKey(s)] !== 'string' || !zoneSuggestions[sessionKey(s)].trim()} checked={zoneForSession(s).source === 'session' && zoneForSession(s).confirmed} onChange={e => setSessionZoneConfirmation(s, e.target.checked)}/> I confirm this timezone applies to this session.</label></details><button onClick={() => beginSessionEdit(s)}>Edit</button><button onClick={() => removeSession(s)}>Remove</button></li>)}</ul>}
     </section>
     <section className="panel"><div className="section-head"><div><h2>Photos</h2><p>Choose JPEG photos or an internal folder to scan without changing them. Android may grant editing access for future use.</p></div><span className="count">{photos.length}</span></div><div className="actions"><button onClick={choosePhotos} disabled={scanning || updatingAccess}>{scanning ? 'Scanning…' : 'Select photos'}</button><button onClick={chooseFolder} disabled={scanning || updatingAccess}>{scanning ? 'Scanning…' : 'Choose photo folder'}</button>{rememberedBatch?.folderUri && !activeFolderUri && <button onClick={resumeFolder} disabled={scanning || updatingAccess}>Resume last folder</button>}{rememberedBatch?.folderUri && <button onClick={forgetFolder} disabled={scanning || updatingAccess}>Forget saved folder</button>}{Array.isArray(rememberedBatch?.photoUris) && rememberedBatch.photoUris.length > 0 && !activeFolderUri && !activePhotoUris.length && <button onClick={resumePhotos} disabled={scanning || updatingAccess}>Resume saved photos</button>}{Array.isArray(rememberedBatch?.photoUris) && rememberedBatch.photoUris.length > 0 && <button onClick={forgetPhotos} disabled={scanning || updatingAccess}>Forget saved photos</button>}</div>{updatingAccess && <p role="status">Updating saved photo access…</p>}{error && <p className="error" role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}{folder && <p className="folder">{folder}{selectionMode === 'folder' ? ' · nonrecursive scan' : ' · companion files not checked'}</p>}{orphanRaws.length > 0 && <details className="orphan-raws"><summary>{orphanRaws.length} ORF file(s) have no matching JPEG</summary><p>These files are not included in the photo preview.</p><ul>{orphanRaws.map((name, index) => <li key={`${name}-${index}`}>{name}</li>)}</ul></details>}{photos.length > 0 && <div className="actions">{checkingHistory ? <button onClick={() => historyController.current?.abort()}>Cancel history check</button> : <button onClick={checkHistory}>Check local edit history</button>}</div>}{historyProgress && <p role="status">Checking photo {historyProgress.current} of {historyProgress.total}…</p>}
       {photos.length > 0 && <><div className="form">
@@ -1335,9 +1387,9 @@ function App() {
           : <small>{alignedDays === null ? 'A dated photo and dive are needed to suggest a date shift.' : `Date shift: ${alignedDays > 0 ? '+' : ''}${alignedDays} day(s). This shift is used for grouping and for proposed EXIF capture timestamps.`}</small>}
         <small>Filename timestamps are estimates. UTC-only dive times use the device timezone ({deviceZone || 'unavailable'}). Review assignments before use.</small>
         <label>Group photos<select value={matchingMode} onChange={e => setMatchingMode(e.target.value)}><option value="sequence">Photo batches in dive order · ignore exact dive time</option><option value="clock">Closest dive clock time</option></select></label>{matchingMode === 'sequence' && <><small>For each day, the first photo batch is suggested for the first dive, the next batch for the next dive. Large gaps between photos split batches; automatic gaps use the time between dives. Review the suggestions and move photos if needed.</small><label>Minimum gap between photo batches (minutes)<input type="number" min="1" max="1440" step="any" placeholder="Automatic" value={batchGap} aria-invalid={!gapValid} onChange={e => setBatchGap(e.target.value)}/></label>{!gapValid ? <small className="error">Enter a gap from 1 to 1440 minutes, or leave it blank for automatic.</small> : gapValue === null && sequence.thresholds.size > 0 ? <small>Automatic gap: {[...new Set(sequence.thresholds.values())].sort((a,b) => a-b).join(', ')} minutes across these days.</small> : null}</>}
-        <label>Camera clock error in seconds<input type="number" step="1" value={clockOffset} aria-describedby="camera-clock-help" onChange={e => { setOffset(e.target.value); setAnchorClock(null); setConfirmedZone(false); }}/></label>
-        <small id="camera-clock-help">Additional error after date alignment. Leave at 0 to keep the original time of day. A positive value moves the capture time earlier.</small>
-        <details onToggle={e => setAnchorExpanded(e.currentTarget.open)}><summary>Estimate from an anchor photo</summary><p>Choose a photo and enter its independently known actual local time. This estimates the additional clock error in whole seconds using the current date alignment. Changing the date alignment or the anchor photo's baseline clears an applied estimate.</p>{anchorExpanded && <label>Anchor photo<select value={anchorUri} onChange={e => setAnchorUri(e.target.value)}><option value="">Choose a photo</option>{photos.map(photo => <option key={photo.uri} value={photo.uri}>{photo.name}</option>)}</select></label>}{anchorPhoto && <p>Camera time used: {anchorBaseline || 'unavailable'} · {photoView(anchorPhoto).baselineSource}</p>}<label>Actual local time (YYYY-MM-DD HH:MM:SS)<input type="text" placeholder="2024-01-01 23:59:00" value={anchorActual} onChange={e => setAnchorActual(e.target.value)}/></label><p>{pairingIncomplete ? 'Complete date pairing to estimate the additional clock error.' : anchorEstimate === null ? 'Select a photo with an available camera time and enter the actual local time including seconds.' : `Estimated additional camera error: ${anchorEstimate} seconds`}</p><button type="button" disabled={anchorEstimate === null} onClick={() => { setOffset(String(anchorEstimate)); setAnchorClock({ dayShift: alignedDays, photoUri: anchorUri, baseline: anchorBaseline }); setConfirmedZone(false); }}>Use this estimate</button></details>
+        <label>Camera clock error in seconds<input type="number" step="1" value={clockOffset} disabled={scanning || draftWorking} aria-invalid={!usableOffset} aria-describedby="camera-clock-help" onChange={e => updateBatchClock(e.target.value)}/></label>
+        <small id="camera-clock-help" className={!usableOffset ? 'error' : undefined}>{!usableOffset ? 'Enter a whole number of seconds (use 0 for no additional clock error).' : 'Additional error after date alignment. Leave at 0 to keep the original time of day. A positive value moves the capture time earlier.'}</small>
+        <details onToggle={e => setAnchorExpanded(e.currentTarget.open)}><summary>Estimate from an anchor photo</summary><p>Choose a photo and enter its independently known actual local time. This estimates the additional clock error in whole seconds using the current date alignment. Changing the date alignment or the anchor photo's baseline clears an applied estimate.</p>{anchorExpanded && <label>Anchor photo<select value={anchorUri} onChange={e => setAnchorUri(e.target.value)}><option value="">Choose a photo</option>{photos.map(photo => <option key={photo.uri} value={photo.uri}>{photo.name}</option>)}</select></label>}{anchorPhoto && <p>Camera time used: {anchorBaseline || 'unavailable'} · {photoView(anchorPhoto).baselineSource}</p>}<label>Actual local time (YYYY-MM-DD HH:MM:SS)<input type="text" placeholder="2024-01-01 23:59:00" value={anchorActual} onChange={e => setAnchorActual(e.target.value)}/></label><p>{pairingIncomplete ? 'Complete date pairing to estimate the additional clock error.' : anchorEstimate === null ? 'Select a photo with an available camera time and enter the actual local time including seconds.' : `Estimated additional camera error: ${anchorEstimate} seconds`}</p><button type="button" disabled={anchorEstimate === null || scanning || draftWorking} onClick={() => { invalidateClockReview(); setOffset(String(anchorEstimate)); setAnchorClock({ dayShift: alignedDays, photoUri: anchorUri, baseline: anchorBaseline }); }}>Use this estimate</button></details>
         {sessions.length > 0 && <details className="session-clock"><summary>Session camera clock overrides{hasClockOverrides ? ` · ${Object.keys(sessionClockOverrides).length} set` : ''}</summary>
           <p id="session-clock-help">Leave blank to use the batch error. Enter whole seconds after date alignment. Positive values move capture times earlier and negative values move them later. Automatic grouping uses the batch clock. Each override applies after a photo has a session assignment.</p>
           {sessions.map((session, index) => {
@@ -1381,7 +1433,8 @@ function App() {
         const activeZone = zoneForSession(selectedSession);
         const zoneResult = zoneResults[photo.uri];
         const activeZoneResult = activeZone.confirmed && zoneResult?.zone === activeZone.zone && zoneResult.wallTime === v.corrected ? zoneResult : null;
-        const time = v.corrected ? wallTimeNanoseconds(v.corrected) : null;
+        let time = null;
+        if (v.corrected) { try { time = wallTimeNanoseconds(v.corrected); } catch { time = null; } }
         const outside = matchingMode === 'clock' && manualMove && matchedWindow && time !== null && (time < matchedWindow.startNs - 900_000_000_000n || time > matchedWindow.endNs + 900_000_000_000n);
         return <section className="photo-detail" ref={photoDetailRef} aria-label="Selected photo details" aria-live="polite">
           <div className="photo-detail-head"><div><h3>Selected photo</h3><strong>{photo.name}</strong></div><button type="button" onClick={() => setSelectedPhotoUri('')}>Close details</button></div>
@@ -1426,7 +1479,7 @@ function App() {
         : <p>{writeUnavailableReason ? `${writeUnavailableReason}.` : 'This build supports preparing and checking drafts.'} Apply is unavailable.</p>}
       <div className="actions">
         <button onClick={prepareDrafts} disabled={!snapshot || draftWorking || checkingOriginal || rescanRequired.size > 0}>Prepare drafts for assigned photos</button>
-        {draftWorking && draftProgress && <button onClick={cancelDrafts}>Stop preparing</button>}
+        {draftWorking && draftProgress && !checkingAllDrafts && <button onClick={cancelDrafts}>Stop preparing</button>}
         <button onClick={refreshSavedDrafts} disabled={draftWorking}>Refresh saved drafts</button>
         <button onClick={reviewPreparedBatch} disabled={draftWorking || batchSelection.length === 0 || batchSelection.length > 256}>Review selected drafts</button>
         <button onClick={loadBatchHistory} disabled={draftWorking}>Check saved batches</button>
@@ -1462,7 +1515,7 @@ function App() {
         const labels = { PENDING: 'No completed edit recorded', NO_CHANGE: 'No changes were needed', COMMITTED: 'Edited and checked', COMMITTED_RESULT_MISSING: 'Edit checked · result record incomplete', NEEDS_RECOVERY: 'Check write record and restore if needed', RESTORED: 'Original restored', ABORTED: 'Unstarted write closed', CLEANUP_INTERRUPTED: 'Backup removal interrupted', CLEANED: 'Backup removed', EDITED_CLEANUP_INTERRUPTED: 'Edited photo · backup removal interrupted', EDITED_BACKUP_REMOVED: 'Edited photo · backup removed', NEEDS_REVIEW: 'Record needs review' };
         return <li key={photo.reviewId}><div><strong>{photo.name || `Photo ${photo.reviewId.slice(0, 8)}`}</strong><span>{labels[photo.state] || 'Record needs review'}</span></div></li>;
       })}</ul></>}</details>)}</section>}
-      {draftProgress && <p role="status">Preparing photo {draftProgress.current} of {draftProgress.total}…</p>}
+      {draftProgress && <p role="status">{checkingAllDrafts ? 'Checking draft' : 'Preparing photo'} {draftProgress.current} of {draftProgress.total}…</p>}
       {draftMessage && <p role="status">{draftMessage}</p>}
       {snapshot && draftOutcomeFiles.length > 0 && <PagedRows items={draftOutcomeFiles} label="Prepared draft results" render={file => {
         const outcome = draftOutcomes[file.source.uri], result = outcome.result;
@@ -1472,7 +1525,7 @@ function App() {
             {result.warnings?.map(warning => <span key={warning} className="error">May remove {warning} metadata</span>)}</>}
         </div></li>;
       }}/>}
-      {draftItems.length > 0 && <><p>Saved private drafts and incomplete preparations</p><p>Known private draft files: {bytesLabel(sumKnownBytes(draftItems, 'bytes'))} · Original backup files: {bytesLabel(sumKnownBytes(draftItems.filter(item => item.hasBackupFile), 'backupBytes'))}. These are file sizes, not all app storage; an inventory does not verify that a backup can be restored.</p><p>Backups stay in the app until you remove them. Removing the app also removes its backups.</p><PagedRows items={draftItems} label="Saved private drafts" render={item => {
+      {draftItems.length > 0 && <><p>Saved private drafts and incomplete preparations</p><p>Known private draft files: {bytesLabel(sumKnownBytes(draftItems, 'bytes'))} · Original backup files: {bytesLabel(sumKnownBytes(draftItems.filter(item => item.hasBackupFile), 'backupBytes'))}. These are file sizes, not all app storage; an inventory does not verify that a backup can be restored.</p><p>Backups stay in the app until you remove them. Removing the app also removes its backups.</p>{(checkableDrafts.length > 1 || checkedDraftIds.length > 0) && <div className="actions" aria-label="Batch draft selection">{checkableDrafts.length > 1 && <button type="button" disabled={draftWorking} onClick={checkAllSavedDrafts}>Check all saved drafts ({checkableDrafts.length})</button>}{checkingAllDrafts && draftProgress && <button type="button" onClick={cancelDrafts}>Stop checking</button>}{checkedDraftIds.length > 0 && <button type="button" disabled={draftWorking || checkedDraftIds.slice(0, 256).every(id => batchSelection.includes(id))} onClick={() => { setBatchReview(null); setBatchSelection(checkedDraftIds.slice(0, 256)); }}>{checkedDraftIds.length > 256 ? 'Select first 256 checked' : `Select all checked (${checkedDraftIds.length})`}</button>}{batchSelection.length > 0 && <button type="button" disabled={draftWorking} onClick={() => { setBatchReview(null); setBatchSelection([]); }}>Clear selection ({batchSelection.length})</button>}</div>}<PagedRows items={draftItems} label="Saved private drafts" render={item => {
         const checked = draftReopened[item.reviewId];
         return <li key={item.reviewId}><div><strong>{item.name || `Draft ${item.reviewId.slice(0, 8)}`}</strong>
           <span>{bytesLabel(item.bytes)} in known private files · {item.journalEvidence ? 'Write record · check status' : item.suspicious ? 'Needs review' : item.hasReview ? 'Saved draft' : 'Incomplete preparation'}</span>
