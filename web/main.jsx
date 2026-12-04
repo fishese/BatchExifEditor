@@ -24,7 +24,9 @@ import { draftRequest } from '../src/draft-request.js';
 import { draftInventorySnapshot, runDraftOperation, timestampEvidenceWarning } from '../src/draft-inventory.js';
 import { batchAttemptReasonText, canReviewSavedBatch, describeSavedAttempt, preflightStopText, validateBatchResult } from '../src/batch-attempt.js';
 import { acknowledgeSourceRescan, checkSourceMutationCanStart, createSourceMutation, observeSourceMutation, persistSelectionWithMutationLocks, readSourceMutation, sourceMutationUris, withSourceMutation } from '../src/source-mutations.js';
+import { applyWorkspaceToLoadedPhotos, readWorkspaces, removeWorkspace, upsertWorkspace, workspaceProtectedFolderUris, workspaceProtectedPhotoUris, writeWorkspaces } from '../src/workspace-presets.js';
 import { PhotoAssignmentDrag } from './photo-assignment-drag.jsx';
+import iconUrl from '../public/icon.svg';
 import './style.css';
 const PhotoBrowser = registerPlugin('PhotoBrowser');
 const gpsLabel = gps => gps ? `${gps.latitude.toFixed(6)}, ${gps.longitude.toFixed(6)}` : 'not available';
@@ -158,6 +160,11 @@ function App() {
   const [activePhotoUris, setActivePhotoUris] = useState([]);
   const [rememberedBatch, setRememberedBatch] = useState(() => { try { return JSON.parse(localStorage.getItem('pme.batch.v1') || 'null'); } catch { return null; } });
   const savedPhotoPermissions = useRef(Array.isArray(rememberedBatch?.photoUris) ? rememberedBatch.photoUris : []);
+  const [workspaces, setWorkspaces] = useState(() => readWorkspaces(localStorage));
+  const workspacesRef = useRef(workspaces);
+  workspacesRef.current = workspaces;
+  const [activeWorkspaceId, setActiveWorkspaceId] = useState(null);
+  const [workspaceName, setWorkspaceName] = useState('');
   const [scanning, setScanning] = useState(false);
   const [updatingAccess, setUpdatingAccess] = useState(false);
   const [offset, setOffset] = useState('0');
@@ -337,7 +344,8 @@ function App() {
     try {
       setRememberedBatch(persistSelectionWithMutationLocks(localStorage, value));
       const current = new Set(activeFolderUri ? [] : activePhotoUris);
-      const noLongerUsed = savedPhotoPermissions.current.filter(uri => typeof uri === 'string' && uri.startsWith('content://') && !current.has(uri));
+      const protectedPhotos = workspaceProtectedPhotoUris(workspacesRef.current);
+      const noLongerUsed = savedPhotoPermissions.current.filter(uri => typeof uri === 'string' && uri.startsWith('content://') && !current.has(uri) && !protectedPhotos.has(uri));
       savedPhotoPermissions.current = activeFolderUri ? [] : activePhotoUris;
       if (noLongerUsed.length && Capacitor.isNativePlatform()) {
         setUpdatingAccess(true);
@@ -649,47 +657,49 @@ function App() {
     setBatchGap(typeof batch.batchGap === 'string' ? batch.batchGap : '');
     setConfirmedLocal(false); setConfirmedZone(false);
   }
-  async function resumeFolder() {
+  async function resumeFolder(batchOverride = null) {
     if (updatingAccess) return;
-    if (!rememberedBatch?.folderUri) return;
+    const targetBatch = batchOverride?.folderUri ? batchOverride : rememberedBatch;
+    if (!targetBatch?.folderUri) return;
     setScanning(true); setError('');
     const clockRevision = clockResetRevision.current;
     try {
       const mutationAtStart = readSourceMutation(localStorage);
-      const result = await PhotoBrowser.resumeFolder({ uri: rememberedBatch.folderUri });
+      const result = await PhotoBrowser.resumeFolder({ uri: targetBatch.folderUri });
       if (clockRevision !== clockResetRevision.current) { setNotice('Sessions changed during scanning. Rescan the saved folder again.'); return; }
       const remaining = acknowledgeSourceRescan(localStorage, mutationAtStart, result.photos);
       setSelectionMode('folder'); setActivePhotoUris([]);
-      const locked = new Set([...rescanRequiredRef.current, ...(rememberedBatch.needsRescan || []),
+      const locked = new Set([...rescanRequiredRef.current, ...(targetBatch.needsRescan || []),
         ...sourceMutationUris(mutationAtStart, result.photos), ...remaining]);
-      const overrides = restoreSessionClockOverrides(rememberedBatch.sessionClockOverrides, sessionsRef.current);
-      lockChangedSessionClockSources(rememberedBatch, result.photos, overrides, locked);
-      const restored = lockRescannedSources(restoreMoves(rememberedBatch, result.photos, new Set(sessionsRef.current.map(sessionKey))), result.photos, locked);
+      const overrides = restoreSessionClockOverrides(targetBatch.sessionClockOverrides, sessionsRef.current);
+      lockChangedSessionClockSources(targetBatch, result.photos, overrides, locked);
+      const restored = lockRescannedSources(restoreMoves(targetBatch, result.photos, new Set(sessionsRef.current.map(sessionKey))), result.photos, locked);
       setPhotos(result.photos); setOrphanRaws(result.orphanRaws || []); setOccupiedNames(result.occupiedNames || []); setFolder(result.folder); setActiveFolderUri(result.folderUri); replaceMoves(restored.moves);
-      restoreBatchOptions(rememberedBatch, true, locked, overrides);
+      restoreBatchOptions(targetBatch, true, locked, overrides);
       setNotice(restored.dropped ? `${restored.dropped} assignment(s) need review because their sources or sessions changed.` : 'Folder rescanned. Confirm time settings again before matching.');
       setRescanRequired(new Set(remaining));
     } catch (e) { setError(e.message || 'Could not resume folder. Choose it again.'); }
     finally { setScanning(false); }
   }
-  async function resumePhotos() {
+  async function resumePhotos(batchOverride = null) {
     if (updatingAccess) return;
-    if (!Array.isArray(rememberedBatch?.photoUris) || !rememberedBatch.photoUris.length) return;
+    const targetBatch = Array.isArray(batchOverride?.photoUris) && batchOverride.photoUris.length ? batchOverride : rememberedBatch;
+    if (!Array.isArray(targetBatch?.photoUris) || !targetBatch.photoUris.length) return;
     setScanning(true); setError('');
     const clockRevision = clockResetRevision.current;
     try {
       const mutationAtStart = readSourceMutation(localStorage);
-      const result = await PhotoBrowser.resumePhotos({ uris: rememberedBatch.photoUris });
+      const result = await PhotoBrowser.resumePhotos({ uris: targetBatch.photoUris });
       if (clockRevision !== clockResetRevision.current) { setNotice('Sessions changed during scanning. Rescan the saved photos again.'); return; }
       if (!result.photos.length) throw new Error('Saved photos are unavailable. Select them again or reconnect their storage.');
       const remaining = acknowledgeSourceRescan(localStorage, mutationAtStart, result.photos);
-      const locked = new Set([...rescanRequiredRef.current, ...(rememberedBatch.needsRescan || []),
+      const locked = new Set([...rescanRequiredRef.current, ...(targetBatch.needsRescan || []),
         ...sourceMutationUris(mutationAtStart, result.photos), ...remaining]);
-      const overrides = restoreSessionClockOverrides(rememberedBatch.sessionClockOverrides, sessionsRef.current);
-      lockChangedSessionClockSources(rememberedBatch, result.photos, overrides, locked);
-      const restored = lockRescannedSources(restoreMoves(rememberedBatch, result.photos, new Set(sessionsRef.current.map(sessionKey))), result.photos, locked);
-      setSelectionMode('files'); setPhotos(result.photos); setOrphanRaws([]); setOccupiedNames([]); setFolder('Selected photos'); setActiveFolderUri(''); setActivePhotoUris(rememberedBatch.photoUris); replaceMoves(restored.moves);
-      restoreBatchOptions(rememberedBatch, false, locked, overrides);
+      const overrides = restoreSessionClockOverrides(targetBatch.sessionClockOverrides, sessionsRef.current);
+      lockChangedSessionClockSources(targetBatch, result.photos, overrides, locked);
+      const restored = lockRescannedSources(restoreMoves(targetBatch, result.photos, new Set(sessionsRef.current.map(sessionKey))), result.photos, locked);
+      setSelectionMode('files'); setPhotos(result.photos); setOrphanRaws([]); setOccupiedNames([]); setFolder('Selected photos'); setActiveFolderUri(''); setActivePhotoUris(targetBatch.photoUris); replaceMoves(restored.moves);
+      restoreBatchOptions(targetBatch, false, locked, overrides);
       setNotice(`Saved photos rescanned.${result.skipped ? ` ${result.skipped} file(s) unavailable or access expired; select them again if needed.` : ''}${restored.dropped ? ` ${restored.dropped} assignment(s) need review because their sources or sessions changed.` : ''} Companion files have not been checked.`);
       setRescanRequired(new Set(remaining));
     } catch (e) { setError(e.message || 'Could not resume the saved photos.'); }
@@ -700,7 +710,9 @@ function App() {
     if (!Array.isArray(rememberedBatch?.photoUris) || !rememberedBatch.photoUris.length) return;
     setScanning(true);
     try {
-      await PhotoBrowser.forgetPhotos({ uris: rememberedBatch.photoUris });
+      const protectedPhotos = workspaceProtectedPhotoUris(workspacesRef.current);
+      const releasable = rememberedBatch.photoUris.filter(uri => !protectedPhotos.has(uri));
+      if (releasable.length && Capacitor.isNativePlatform()) await PhotoBrowser.forgetPhotos({ uris: releasable });
       localStorage.removeItem('pme.batch.v1');
       const wasActive = activePhotoUris.length > 0 && activePhotoUris.length === rememberedBatch.photoUris.length && activePhotoUris.every(uri => rememberedBatch.photoUris.includes(uri));
       savedPhotoPermissions.current = []; if (wasActive) setActivePhotoUris([]); setRememberedBatch(null);
@@ -715,7 +727,8 @@ function App() {
     if (!rememberedBatch?.folderUri) return;
     setScanning(true);
     try {
-      await PhotoBrowser.forgetFolder({ uri: rememberedBatch.folderUri });
+      const protectedFolders = workspaceProtectedFolderUris(workspacesRef.current);
+      if (!protectedFolders.has(rememberedBatch.folderUri) && Capacitor.isNativePlatform()) await PhotoBrowser.forgetFolder({ uri: rememberedBatch.folderUri });
       localStorage.removeItem('pme.batch.v1');
       const wasActive = activeFolderUri === rememberedBatch.folderUri;
       if (wasActive) setActiveFolderUri(''); setRememberedBatch(null);
@@ -724,6 +737,166 @@ function App() {
       setNotice('Saved folder forgotten. The files were not changed.');
     } catch { setError('Could not forget the saved folder or its permission.'); }
     finally { setScanning(false); }
+  }
+  function currentWorkspaceSnapshot() {
+    const liveBatch = photos.length > 0 || activeFolderUri || activePhotoUris.length > 0
+      ? {
+        ...(activeFolderUri ? { folderUri: activeFolderUri } : {}),
+        ...(activePhotoUris.length ? { photoUris: activePhotoUris } : {}),
+        folder,
+        selectionMode,
+        sources: photos.map(p => ({ uri: p.uri, size: p.size, modified: p.modified })),
+        moves,
+        needsRescan: [...rescanRequired],
+        offset,
+        sessionClockOverrides,
+        anchorClock,
+        datePairing,
+        gpsMode,
+        renameEnabled,
+        mtimeEnabled,
+        matchingMode,
+        batchGap,
+      }
+      : rememberedBatch;
+    return { sessions: sessionsRef.current, siteZone, zoneSuggestions, batch: liveBatch };
+  }
+  function saveWorkspaceSet({ asNew = false, targetId = null } = {}) {
+    if (scanning || updatingAccess || draftOperationBusy()) return;
+    const id = asNew ? null : (targetId || activeWorkspaceId);
+    try {
+      const { workspaces: next, saved } = upsertWorkspace(workspacesRef.current, currentWorkspaceSnapshot(), {
+        id,
+        name: asNew || !id ? workspaceName : '',
+      });
+      writeWorkspaces(localStorage, next);
+      workspacesRef.current = next;
+      setWorkspaces(next);
+      setActiveWorkspaceId(saved.id);
+      if (asNew || !id) setWorkspaceName('');
+      const moveCount = Object.keys(saved.batch?.moves || {}).length;
+      setError('');
+      setNotice(`Saved "${saved.name}" (${saved.sessions.length} session(s), ${moveCount} manual assignment(s)).`);
+    } catch (e) { setError(e.message || 'Could not save this session set.'); }
+  }
+  async function loadWorkspaceSet(workspace) {
+    if (!workspace || scanning || updatingAccess || draftOperationBusy() || pendingImportRef.current || nativeImport) return;
+    if (pendingSourceMutation.current && !pendingSourceMutation.current.settled) {
+      setError('Finish or check the active photo operation before switching session sets.'); return;
+    }
+    setError('');
+    clockResetRevision.current++;
+    invalidateClockReview();
+    const restoredSessions = structuredClone(workspace.sessions || []);
+    sessionsRef.current = restoredSessions;
+    setSessions(restoredSessions);
+    setDuplicateReviews([]); setManual(false); setEditingKey(null);
+    const nextZone = workspace.siteZone || '';
+    setSiteZone(nextZone);
+    try { localStorage.setItem('pme.preferredZone', nextZone); } catch {}
+    setZoneSuggestions(structuredClone(workspace.zoneSuggestions || {}));
+    setZoneConfirmations({}); setConfirmedLocal(false); setConfirmedZone(false);
+    setActiveWorkspaceId(workspace.id);
+
+    const batch = workspace.batch;
+    if (!batch) {
+      replaceMoves({}); setSessionClockOverrides({}); setOffset('0'); setAnchorClock(null); setDatePairing(null);
+      setNotice(`Loaded "${workspace.name}" (${restoredSessions.length} session(s)).`);
+      return;
+    }
+    if (batch.folderUri || batch.photoUris?.length) {
+      try {
+        const persisted = persistSelectionWithMutationLocks(localStorage, batch);
+        setRememberedBatch(persisted);
+        savedPhotoPermissions.current = persisted.folderUri ? [] : (persisted.photoUris || []);
+        if (Capacitor.isNativePlatform()) {
+          if (persisted.folderUri) await resumeFolder(persisted);
+          else if (persisted.photoUris?.length) await resumePhotos(persisted);
+          return;
+        }
+      } catch {
+        setError('Could not restore the saved photo selection.');
+        return;
+      }
+    }
+    if (currentPhotos.current.length > 0) {
+      const mutationLocks = sourceMutationUris(readSourceMutation(localStorage), currentPhotos.current);
+      const locked = new Set([...rescanRequiredRef.current, ...(batch.needsRescan || []), ...mutationLocks]);
+      const applied = applyWorkspaceToLoadedPhotos(workspace, currentPhotos.current, locked);
+      replaceMoves(applied.moves);
+      restoreBatchOptions(batch, selectionMode === 'folder', locked, applied.overrides);
+      setNotice(`Loaded "${workspace.name}".${applied.dropped ? ` ${applied.dropped} assignment(s) need review.` : ' Confirm time settings before reviewing.'}`);
+    } else {
+      const overrides = restoreSessionClockOverrides(batch.sessionClockOverrides, restoredSessions);
+      replaceMoves({});
+      restoreBatchOptions(batch, false, new Set(), overrides);
+      setNotice(`Loaded "${workspace.name}" (${restoredSessions.length} session(s)). Select photos to match.`);
+    }
+  }
+  async function deleteWorkspaceSet(workspace) {
+    if (!workspace || scanning || updatingAccess || draftOperationBusy()) return;
+    if (!window.confirm(`Delete saved session set "${workspace.name}"?`)) return;
+    try {
+      const next = removeWorkspace(workspacesRef.current, workspace.id);
+      writeWorkspaces(localStorage, next);
+      workspacesRef.current = next;
+      setWorkspaces(next);
+      if (activeWorkspaceId === workspace.id) setActiveWorkspaceId(null);
+      if (Capacitor.isNativePlatform()) {
+        const keepFolders = workspaceProtectedFolderUris(next);
+        if (rememberedBatch?.folderUri) keepFolders.add(rememberedBatch.folderUri);
+        if (activeFolderUri) keepFolders.add(activeFolderUri);
+        if (workspace.batch?.folderUri && !keepFolders.has(workspace.batch.folderUri)) {
+          await PhotoBrowser.forgetFolder({ uri: workspace.batch.folderUri }).catch(() => {});
+        }
+        const keepPhotos = workspaceProtectedPhotoUris(next);
+        for (const uri of [...(rememberedBatch?.photoUris || []), ...activePhotoUris]) keepPhotos.add(uri);
+        const releasable = (workspace.batch?.photoUris || []).filter(uri => !keepPhotos.has(uri));
+        if (releasable.length) await PhotoBrowser.forgetPhotos({ uris: releasable }).catch(() => {});
+      }
+      setNotice(`Deleted saved set "${workspace.name}".`);
+    } catch (e) { setError(e.message || 'Could not delete the saved session set.'); }
+  }
+  async function clearOpenedWorkspace() {
+    if (scanning || updatingAccess || draftOperationBusy() || pendingImportRef.current || nativeImport) return;
+    if (pendingSourceMutation.current && !pendingSourceMutation.current.settled) {
+      setError('Finish or check the active photo operation before clearing.'); return;
+    }
+    if (!sessions.length && !photos.length && !rememberedBatch) return;
+    if (!window.confirm('Clear currently opened sessions and photo grouping from the screen? Saved session sets are kept.')) return;
+    setScanning(true);
+    try {
+      if (Capacitor.isNativePlatform()) {
+        const keepFolders = workspaceProtectedFolderUris(workspacesRef.current);
+        const folderToRelease = activeFolderUri || rememberedBatch?.folderUri;
+        if (folderToRelease && !keepFolders.has(folderToRelease)) {
+          await PhotoBrowser.forgetFolder({ uri: folderToRelease }).catch(() => {});
+        }
+        const keepPhotos = workspaceProtectedPhotoUris(workspacesRef.current);
+        const photosToRelease = [...new Set([...activePhotoUris, ...(rememberedBatch?.photoUris || [])])].filter(uri => !keepPhotos.has(uri));
+        if (photosToRelease.length) await PhotoBrowser.forgetPhotos({ uris: photosToRelease }).catch(() => {});
+      }
+      savedPhotoPermissions.current = [];
+      if (rescanRequiredRef.current.size === 0) {
+        localStorage.removeItem('pme.batch.v1');
+        setRememberedBatch(null);
+      } else if (rememberedBatch) {
+        const lockedOnly = persistSelectionWithMutationLocks(localStorage, { sources: rememberedBatch.sources || [], moves: {}, needsRescan: [...rescanRequiredRef.current] });
+        setRememberedBatch(lockedOnly);
+      }
+      clockResetRevision.current++;
+      invalidateClockReview();
+      sessionsRef.current = []; setSessions([]);
+      setPhotos([]); setOrphanRaws([]); setOccupiedNames([]); setFolder('');
+      setActiveFolderUri(''); setActivePhotoUris([]);
+      replaceMoves({}); setSessionClockOverrides({}); setOffset('0');
+      setAnchorClock(null); setDatePairing(null);
+      setZoneSuggestions({}); setZoneConfirmations({});
+      setConfirmedLocal(false); setConfirmedZone(false);
+      setDuplicateReviews([]); setManual(false); setEditingKey(null);
+      setActiveWorkspaceId(null); setError('');
+      setNotice('Cleared opened sessions and photo grouping. Saved session sets are kept.');
+    } finally { setScanning(false); }
   }
   async function checkHistory() {
     if (historyController.current) return;
@@ -1347,26 +1520,32 @@ function App() {
       }
     }
   }
+  const activeWorkspace = workspaces.find(item => item.id === activeWorkspaceId) || null;
+  const hasOpenWorkspace = sessions.length > 0 || photos.length > 0 || Boolean(rememberedBatch);
   return <main>
-    <header><div className="brand-head"><img src="/icon.svg" alt="" className="app-mark" width="52" height="52"/><div><div className="eyebrow">OFFLINE · {writeAvailable ? 'EXIF EDITOR' : 'EARLY PREVIEW'}</div><h1>Photo Metadata Editor</h1></div></div><p>{Capacitor.isNativePlatform() ? 'Bring your dive sessions and photos together, then review every change before editing.' : 'Preview dive sessions here. Photo selection and editing are available in the Android app.'}</p></header>
-    {rescanRequired.size > 0 && <section className="panel" role="alert"><strong>Rescan required</strong><p>{rescanRequired.size} photo(s) changed or could not be verified. Rescan before creating another review; affected photos will remain unassigned for review.</p>{canRescanFolder && <button onClick={resumeFolder} disabled={scanning || updatingAccess}>Rescan current folder</button>}{canRescanPhotos && <button onClick={resumePhotos} disabled={scanning || updatingAccess}>Rescan selected photos</button>}{!canRescanFolder && !canRescanPhotos && <p>Select the photos or folder again to rescan.</p>}</section>}
+    <header><div className="brand-head"><img src={iconUrl} alt="" className="app-mark" width="38" height="38"/><div><div className="eyebrow">OFFLINE · {writeAvailable ? 'EXIF EDITOR' : 'EARLY PREVIEW'}</div><h1>Photo Metadata Editor</h1></div></div><p>{Capacitor.isNativePlatform() ? 'Bring your dive sessions and photos together, then review every change before editing.' : 'Preview dive sessions here. Photo selection and editing are available in the Android app.'}</p></header>
+    {rescanRequired.size > 0 && <section className="panel" role="alert"><strong>Rescan required</strong><p>{rescanRequired.size} photo(s) changed or could not be verified. Rescan before creating another review; affected photos will remain unassigned for review.</p>{canRescanFolder && <button onClick={() => resumeFolder()} disabled={scanning || updatingAccess}>Rescan current folder</button>}{canRescanPhotos && <button onClick={() => resumePhotos()} disabled={scanning || updatingAccess}>Rescan selected photos</button>}{!canRescanFolder && !canRescanPhotos && <p>Select the photos or folder again to rescan.</p>}</section>}
     <section className="panel"><div className="section-head"><div><h2>Sessions</h2><p>Import DiveFrame data or add a session by hand.</p></div><span className="count">{sessions.length}</span></div>
-      <div className="actions">{Capacitor.isNativePlatform() ? <button className="primary" disabled={!!pendingImport || !!nativeImport} onClick={selectSessionJson}>Import session data</button> : <label className="button primary">Import session data<input type="file" accept="application/json,.json" disabled={!!pendingImport} onChange={importFile}/></label>}<button onClick={() => { if (manual) { setManual(false); setEditingKey(null); setError(''); } else beginSessionEdit(); }}>{manual ? 'Cancel' : 'Add session manually'}</button></div>
+      <div className="actions">{Capacitor.isNativePlatform() ? <button className="primary" disabled={!!pendingImport || !!nativeImport} onClick={selectSessionJson}>Import session data</button> : <label className="button primary">Import session data<input type="file" accept="application/json,.json" disabled={!!pendingImport} onChange={importFile}/></label>}<button onClick={() => { if (manual) { setManual(false); setEditingKey(null); setError(''); } else beginSessionEdit(); }}>{manual ? 'Cancel' : 'Add session manually'}</button><button type="button" disabled={!hasOpenWorkspace || scanning || updatingAccess || draftWorking} onClick={() => saveWorkspaceSet()}>Save current</button><button type="button" disabled={!hasOpenWorkspace || scanning || updatingAccess || draftWorking || !!pendingImport || !!nativeImport} onClick={clearOpenedWorkspace}>Clear opened</button></div>
+      {(workspaces.length > 0 || hasOpenWorkspace) && <details className="saved-workspaces"><summary>Saved session sets · {workspaces.length}{activeWorkspace ? ` · active: ${activeWorkspace.name}` : ''}</summary>
+        <div className="workspace-save-bar"><input type="text" aria-label="Saved session set name" placeholder="Set name (optional)" maxLength="80" value={workspaceName} onChange={e => setWorkspaceName(e.target.value)}/><button type="button" disabled={!hasOpenWorkspace || scanning || updatingAccess || draftWorking} onClick={() => saveWorkspaceSet({ asNew: true })}>Save as new</button></div>
+        {workspaces.length === 0 ? <small>Save opened sessions and manual photo assignments here so you can clear or switch sets without losing grouping.</small> : <ul className="workspace-list">{workspaces.map(ws => <li key={ws.id} className={ws.id === activeWorkspaceId ? 'active' : undefined}><div className="workspace-meta"><strong>{ws.name}</strong><span>{ws.sessions.length} session(s) · {Object.keys(ws.batch?.moves || {}).length} manual move(s){ws.batch?.sources?.length ? ` · ${ws.batch.sources.length} photo(s)` : ''}</span></div><div className="workspace-actions"><button type="button" disabled={scanning || updatingAccess || draftWorking || !!pendingImport || !!nativeImport} onClick={() => loadWorkspaceSet(ws)}>Load</button><button type="button" disabled={!hasOpenWorkspace || scanning || updatingAccess || draftWorking} onClick={() => saveWorkspaceSet({ targetId: ws.id })}>Overwrite</button><button type="button" disabled={scanning || updatingAccess || draftWorking} onClick={() => deleteWorkspaceSet(ws)}>Delete</button></div></li>)}</ul>}
+      </details>}
       {nativeImport && !pendingImport?.nativeId && <p role="status">Session import pending. <button onClick={() => { if (!importSettling.current) { setNotice('Import cancelled.'); finishNativeImport(nativeImport.id); } }}>Cancel pending import</button></p>}
       {pendingImport && <div className="import-choice" role="region" aria-labelledby="import-choice-title"><strong id="import-choice-title">{sessions.length ? 'Replace existing sessions?' : 'Import sessions?'}</strong>{sessions.length > 0 && <p>Replace removes the current sessions, their local edits and manual photo assignments. Append keeps them and checks for duplicate dives.</p>}<div className="actions"><button className="primary" onClick={() => finishImportChoice('replace')}>{sessions.length ? 'Replace sessions' : 'Import sessions'}</button>{sessions.length > 0 && <button onClick={() => finishImportChoice('append')}>Append sessions</button>}<button onClick={() => finishImportChoice('cancel')}>Cancel</button></div></div>}
       {error && <p className="error" role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       {duplicateReviews.length > 0 && <div className="duplicate-reviews"><h3>Duplicate records</h3><p>Existing sessions are kept unless you choose to replace them.</p>{duplicateReviews.map(diff => <details key={diff.currentKey}><summary>{diff.incoming.site || 'Session'} · {diff.changes.length} difference(s){diff.locallyEdited ? ' · local edits' : ''}</summary>{diff.changes.length === 0 ? <p>No displayed field differences.</p> : <ul>{diff.changes.map(change => <li key={change.field}><strong>{change.field}</strong><br/>Current: {JSON.stringify(change.current)}<br/>Imported: {JSON.stringify(change.incoming)}</li>)}</ul>}<button onClick={() => replaceImported(diff)}>Replace with imported record</button></details>)}</div>}
-      {manual && <form id="session-editor" onSubmit={saveSession} className="form"><label>Site or session name<input required value={name} onChange={e => setName(e.target.value)} maxLength="200"/></label><label>Local start time (optional)<input type="datetime-local" value={start} onChange={e => setStart(e.target.value)}/></label><label>Duration in minutes (optional)<input type="number" min="0" step="any" value={duration} onChange={e => setDuration(e.target.value)}/></label><label>Latitude (optional)<input type="number" step="any" value={latitude} onChange={e => setLatitude(e.target.value)}/></label><label>Longitude (optional)<input type="number" step="any" value={longitude} onChange={e => setLongitude(e.target.value)}/></label><label>Description (optional)<textarea value={description} onChange={e => setDescription(e.target.value)} maxLength="10000"/></label><button className="primary" type="submit">{editingKey ? 'Save local changes' : 'Add session'}</button></form>}
-      {sessions.length === 0 ? <div className="empty"><strong>No sessions yet</strong><span>Your imported data stays on this device.</span></div> : <ul className="sessions">{sessions.map((s, i) => <li key={`${s.origin.sourceId ?? 'manual'}-${s.origin.recordId}-${i}`}><div><strong>{s.site || `Session ${s.number ?? i + 1}`}</strong><span>{s.start.localWallTime || s.start.instantUTC || 'Start time unknown'}{s.durationSeconds != null ? ` · ${Math.round(s.durationSeconds / 60)} min` : ''}</span>{s.gps ? <span>GPS: {gpsLabel(s.gps)}</span> : s.gpsWarning ? <span>{s.gpsWarning}</span> : null}{s.description && <span className="session-desc">{s.description.length > 90 ? `${s.description.slice(0, 90)}…` : s.description}</span>}</div><span className="badge">{s.start.basis === 'local_unverified' ? 'Local time needs confirmation' : s.start.basis === 'unknown' ? 'Time needs review' : s.start.basis.replace('_', ' ')}</span><details className="session-zone"><summary>Session timezone {zoneForSession(s).source === 'session' ? zoneForSession(s).confirmed ? '· confirmed' : '· needs confirmation' : '· uses batch'}</summary><p>Enter a different IANA timezone for this session, or leave blank to use the batch setting. Confirmations must be renewed after a restart or relevant changes.</p><label>Session IANA timezone<input type="text" placeholder="Asia/Hong_Kong" value={typeof zoneSuggestions[sessionKey(s)] === 'string' ? zoneSuggestions[sessionKey(s)] : ''} onChange={e => setSessionZoneSuggestion(s, e.target.value)}/></label><label className="check"><input type="checkbox" disabled={typeof zoneSuggestions[sessionKey(s)] !== 'string' || !zoneSuggestions[sessionKey(s)].trim()} checked={zoneForSession(s).source === 'session' && zoneForSession(s).confirmed} onChange={e => setSessionZoneConfirmation(s, e.target.checked)}/> I confirm this timezone applies to this session.</label></details><button onClick={() => beginSessionEdit(s)}>Edit</button><button onClick={() => removeSession(s)}>Remove</button></li>)}</ul>}
+      {manual && <form id="session-editor" onSubmit={saveSession} className="form"><label>Site or session name<input required value={name} onChange={e => setName(e.target.value)} maxLength="200"/></label><div className="form-row"><label>Local start time (optional)<input type="datetime-local" value={start} onChange={e => setStart(e.target.value)}/></label><label>Duration in minutes (optional)<input type="number" min="0" step="any" value={duration} onChange={e => setDuration(e.target.value)}/></label></div><div className="form-row"><label>Latitude (optional)<input type="number" step="any" value={latitude} onChange={e => setLatitude(e.target.value)}/></label><label>Longitude (optional)<input type="number" step="any" value={longitude} onChange={e => setLongitude(e.target.value)}/></label></div><label>Description (optional)<textarea value={description} onChange={e => setDescription(e.target.value)} maxLength="10000"/></label><button className="primary" type="submit">{editingKey ? 'Save local changes' : 'Add session'}</button></form>}
+      {sessions.length === 0 ? <div className="empty"><strong>No sessions yet</strong><span>Your imported data stays on this device.</span></div> : <ul className="sessions">{sessions.map((s, i) => <li key={`${s.origin.sourceId ?? 'manual'}-${s.origin.recordId}-${i}`} className="session-item"><div className="session-main"><div className="session-title-row"><strong>{s.site || `Session ${s.number ?? i + 1}`}</strong><span className="badge">{s.start.basis === 'local_unverified' ? 'Local time needs confirmation' : s.start.basis === 'unknown' ? 'Time needs review' : s.start.basis.replace('_', ' ')}</span></div><span className="session-meta">{s.start.localWallTime || s.start.instantUTC || 'Start time unknown'}{s.durationSeconds != null ? ` · ${Math.round(s.durationSeconds / 60)} min` : ''}{s.gps ? ` · GPS: ${gpsLabel(s.gps)}` : s.gpsWarning ? ` · ${s.gpsWarning}` : ''}</span>{s.description && <span className="session-desc">{s.description.length > 90 ? `${s.description.slice(0, 90)}…` : s.description}</span>}</div><div className="session-controls"><details className="session-zone"><summary>Session timezone {zoneForSession(s).source === 'session' ? zoneForSession(s).confirmed ? '· confirmed' : '· needs confirmation' : '· uses batch'}</summary><p>Enter a different IANA timezone for this session, or leave blank to use the batch setting. Confirmations must be renewed after a restart or relevant changes.</p><label>Session IANA timezone<input type="text" placeholder="Asia/Hong_Kong" value={typeof zoneSuggestions[sessionKey(s)] === 'string' ? zoneSuggestions[sessionKey(s)] : ''} onChange={e => setSessionZoneSuggestion(s, e.target.value)}/></label><label className="check"><input type="checkbox" disabled={typeof zoneSuggestions[sessionKey(s)] !== 'string' || !zoneSuggestions[sessionKey(s)].trim()} checked={zoneForSession(s).source === 'session' && zoneForSession(s).confirmed} onChange={e => setSessionZoneConfirmation(s, e.target.checked)}/> I confirm this timezone applies to this session.</label></details><div className="session-item-buttons"><button type="button" onClick={() => beginSessionEdit(s)}>Edit</button><button type="button" onClick={() => removeSession(s)}>Remove</button></div></div></li>)}</ul>}
     </section>
-    <section className="panel"><div className="section-head"><div><h2>Photos</h2><p>Choose JPEG photos or an internal folder to scan without changing them. Android may grant editing access for future use.</p></div><span className="count">{photos.length}</span></div><div className="actions"><button onClick={choosePhotos} disabled={scanning || updatingAccess}>{scanning ? 'Scanning…' : 'Select photos'}</button><button onClick={chooseFolder} disabled={scanning || updatingAccess}>{scanning ? 'Scanning…' : 'Choose photo folder'}</button>{rememberedBatch?.folderUri && !activeFolderUri && <button onClick={resumeFolder} disabled={scanning || updatingAccess}>Resume last folder</button>}{rememberedBatch?.folderUri && <button onClick={forgetFolder} disabled={scanning || updatingAccess}>Forget saved folder</button>}{Array.isArray(rememberedBatch?.photoUris) && rememberedBatch.photoUris.length > 0 && !activeFolderUri && !activePhotoUris.length && <button onClick={resumePhotos} disabled={scanning || updatingAccess}>Resume saved photos</button>}{Array.isArray(rememberedBatch?.photoUris) && rememberedBatch.photoUris.length > 0 && <button onClick={forgetPhotos} disabled={scanning || updatingAccess}>Forget saved photos</button>}</div>{updatingAccess && <p role="status">Updating saved photo access…</p>}{error && <p className="error" role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}{folder && <p className="folder">{folder}{selectionMode === 'folder' ? ' · nonrecursive scan' : ' · companion files not checked'}</p>}{orphanRaws.length > 0 && <details className="orphan-raws"><summary>{orphanRaws.length} ORF file(s) have no matching JPEG</summary><p>These files are not included in the photo preview.</p><ul>{orphanRaws.map((name, index) => <li key={`${name}-${index}`}>{name}</li>)}</ul></details>}{photos.length > 0 && <div className="actions">{checkingHistory ? <button onClick={() => historyController.current?.abort()}>Cancel history check</button> : <button onClick={checkHistory}>Check local edit history</button>}</div>}{historyProgress && <p role="status">Checking photo {historyProgress.current} of {historyProgress.total}…</p>}
+    <section className="panel"><div className="section-head"><div><h2>Photos</h2><p>Choose JPEG photos or an internal folder to scan without changing them. Android may grant editing access for future use.</p></div><span className="count">{photos.length}</span></div><div className="actions"><button onClick={choosePhotos} disabled={scanning || updatingAccess}>{scanning ? 'Scanning…' : 'Select photos'}</button><button onClick={chooseFolder} disabled={scanning || updatingAccess}>{scanning ? 'Scanning…' : 'Choose photo folder'}</button>{rememberedBatch?.folderUri && !activeFolderUri && <button onClick={() => resumeFolder()} disabled={scanning || updatingAccess}>Resume last folder</button>}{rememberedBatch?.folderUri && <button onClick={forgetFolder} disabled={scanning || updatingAccess}>Forget saved folder</button>}{Array.isArray(rememberedBatch?.photoUris) && rememberedBatch.photoUris.length > 0 && !activeFolderUri && !activePhotoUris.length && <button onClick={() => resumePhotos()} disabled={scanning || updatingAccess}>Resume saved photos</button>}{Array.isArray(rememberedBatch?.photoUris) && rememberedBatch.photoUris.length > 0 && <button onClick={forgetPhotos} disabled={scanning || updatingAccess}>Forget saved photos</button>}</div>{updatingAccess && <p role="status">Updating saved photo access…</p>}{error && <p className="error" role="alert">{error}</p>}{notice && <p role="status">{notice}</p>}{folder && <p className="folder">{folder}{selectionMode === 'folder' ? ' · nonrecursive scan' : ' · companion files not checked'}</p>}{orphanRaws.length > 0 && <details className="orphan-raws"><summary>{orphanRaws.length} ORF file(s) have no matching JPEG</summary><p>These files are not included in the photo preview.</p><ul>{orphanRaws.map((name, index) => <li key={`${name}-${index}`}>{name}</li>)}</ul></details>}{photos.length > 0 && <div className="actions">{checkingHistory ? <button onClick={() => historyController.current?.abort()}>Cancel history check</button> : <button onClick={checkHistory}>Check local edit history</button>}</div>}{historyProgress && <p role="status">Checking photo {historyProgress.current} of {historyProgress.total}…</p>}
       {photos.length > 0 && <><div className="form">
         <label>Align photo dates<select value={datePairing ? 'paired' : 'automatic'} disabled={scanning || draftWorking} onChange={e => updateDatePairing(e.target.value === 'paired' ? { photoUri: '', sessionId: '' } : null)}>
           <option value="automatic">Match earliest photo day to earliest dive day</option>
           <option value="paired">Pair a photo day with a dive day</option>
         </select></label>
-        {datePairing && <>
+        {datePairing && <div className="form-row">
           <label>Photo day<select value={pairedPhotoDate ? datePairing.photoUri : ''} disabled={scanning || draftWorking} onChange={e => updateDatePairing({ ...datePairing, photoUri: e.target.value, photoDate: e.target.selectedOptions[0]?.dataset.date || null })}>
             <option value="">Choose a photo</option>
             {photos.map(photo => {
@@ -1382,7 +1561,7 @@ function App() {
               return date && <option key={sessionKey(session)} value={sessionKey(session)} data-date={date}>{sessionLabel(session, index)}</option>;
             })}
           </select></label>
-        </>}
+        </div>}
         {pairingIncomplete ? <small role="status">Choose a photo and a dive with available dates to group photos and review EXIF changes. Select a reference again if its date changed.</small>
           : <small>{alignedDays === null ? 'A dated photo and dive are needed to suggest a date shift.' : `Date shift: ${alignedDays > 0 ? '+' : ''}${alignedDays} day(s). This shift is used for grouping and for proposed EXIF capture timestamps.`}</small>}
         <small>Filename timestamps are estimates. UTC-only dive times use the device timezone ({deviceZone || 'unavailable'}). Review assignments before use.</small>

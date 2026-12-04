@@ -366,7 +366,30 @@ try {
   await waitFor(`!!(${button('Clear selection (2)')}) && !(${button('Review selected drafts')}).disabled`);
   await evaluate(`(${button('Clear selection (2)')}).click()`);
   await waitFor(`!(${button('Clear selection (2)')}) && (${button('Review selected drafts')}).disabled`);
-  console.log('Session clocks, per-photo draft payloads, undo and redo across clocks, batch draft checks, and history cleared by rescan or session removal passed.');
+
+  // Verify Edit and Remove are on the same row on a mobile viewport, and exercise Save current -> Clear opened -> Load.
+  assert.equal(await evaluate(`(() => {
+    const [editBtn, removeBtn] = document.querySelectorAll('.sessions li.session-item button');
+    return Math.abs(editBtn.getBoundingClientRect().top - removeBtn.getBoundingClientRect().top) < 2;
+  })()`), true);
+  await evaluate(`${tile('first')}.click()`);
+  await waitFor(`!!${detail} && ${detail}.textContent.includes('first.jpg')`);
+  await evaluate(`(() => {
+    const select = ${assignment};
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, (${group('First dive')}).dataset.photoGroup);
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await waitFor(containsPhoto('First dive', 'first'));
+  await evaluate(`(${button('Save current')}).click()`);
+  await waitFor(`document.querySelector('.saved-workspaces summary').textContent.includes('Saved session sets · 1')`);
+  await evaluate(`window.confirm = () => true; (${button('Clear opened')}).click()`);
+  await waitFor(`document.body.textContent.includes('No sessions yet') && !document.querySelector('.photo-tile')`);
+  await evaluate(`document.querySelector('.saved-workspaces').open = true`);
+  await evaluate(`(${button('Load')}).click()`);
+  await waitFor(`${containsPhoto('First dive', 'first')} && (${override(0)}).value === '60'`);
+  assert.equal(await evaluate(`JSON.parse(localStorage.getItem('pme.batch.v1')).moves['content://pme-synthetic/first']`),
+    await evaluate(`(${group('First dive')}).dataset.photoGroup`));
+  console.log('Session clocks, per-photo draft payloads, undo and redo across clocks, batch draft checks, compact row layout, and saved session sets passed.');
 } finally {
   clearTimeout(timeout);
   browser.kill();
