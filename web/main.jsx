@@ -9,6 +9,7 @@ import { filterReviewFiles } from '../src/review-filter.js';
 import { alignWallTime, dayShiftForDates, filenameTimeEstimate, matchingSessionWallTime, relativeDayShift, suggestRelativeAssignment, suggestSequenceAssignments } from '../src/relative-matching.js';
 import { alignPhotoToDiveStart, computeDiveStartAlignments, diveStartWallTime } from '../src/dive-time-alignment.js';
 import { estimateRenames } from '../src/rename-estimates.js';
+import { DEFAULT_RENAME_TEMPLATE, planRenames, RENAME_PRESETS, RENAME_TOKENS, validateRenameTemplate } from '../src/rename-plan.js';
 import { sessionKey, removeSessionAssignments } from '../src/session-identity.js';
 import { assignmentState, nextAssignmentChange, recordAssignment, replayAssignment } from '../src/assignment-history.js';
 import { lockRescannedSources, restoreMoves } from '../src/resume-batch.js';
@@ -192,7 +193,40 @@ function App() {
   const [selectedPhotoUri, setSelectedPhotoUri] = useState('');
   const photoDetailRef = useRef(null);
   const [gpsMode, setGpsMode] = useState('replace');
-  const [renameEnabled, setRenameEnabled] = useState(false);
+  const [renameEnabled, setRenameEnabled] = useState(() => {
+    try { return localStorage.getItem('pme.renameEnabled.v1') === 'true'; } catch { return false; }
+  });
+  const [renamePreset, setRenamePreset] = useState(() => {
+    try {
+      const saved = localStorage.getItem('pme.renamePreset.v1');
+      return saved === 'custom' || RENAME_PRESETS.some(p => p.id === saved) ? saved : RENAME_PRESETS[0].id;
+    } catch { return RENAME_PRESETS[0].id; }
+  });
+  const [customRenameTemplate, setCustomRenameTemplate] = useState(() => {
+    try { return localStorage.getItem('pme.renameTemplate.v1') || DEFAULT_RENAME_TEMPLATE; } catch { return DEFAULT_RENAME_TEMPLATE; }
+  });
+  const activeRenameTemplate = renamePreset === 'custom'
+    ? customRenameTemplate
+    : (RENAME_PRESETS.find(p => p.id === renamePreset)?.template || DEFAULT_RENAME_TEMPLATE);
+  const renameTemplateCheck = useMemo(() => validateRenameTemplate(activeRenameTemplate), [activeRenameTemplate]);
+  function toggleRenameEnabled(checked) {
+    setRenameEnabled(checked);
+    try { localStorage.setItem('pme.renameEnabled.v1', checked ? 'true' : 'false'); } catch {}
+  }
+  function changeRenamePreset(next) {
+    setRenamePreset(next);
+    try { localStorage.setItem('pme.renamePreset.v1', next); } catch {}
+    if (next === 'custom' && !customRenameTemplate.trim()) {
+      setCustomRenameTemplate(DEFAULT_RENAME_TEMPLATE);
+      try { localStorage.setItem('pme.renameTemplate.v1', DEFAULT_RENAME_TEMPLATE); } catch {}
+    }
+  }
+  function changeCustomRenameTemplate(value) {
+    setCustomRenameTemplate(value);
+    try { localStorage.setItem('pme.renameTemplate.v1', value); } catch {}
+  }
+  const [renameResult, setRenameResult] = useState(null);
+  const [renameHistory, setRenameHistory] = useState(null);
   const [allowMissingExif, setAllowMissingExif] = useState(() => {
     try { return localStorage.getItem('pme.allowMissingExif.v1') === 'true'; } catch { return false; }
   });
@@ -296,7 +330,13 @@ function App() {
   const [historyProgress, setHistoryProgress] = useState(null);
   const [zoneResults, setZoneResults] = useState({});
   const [zoneChoices, setZoneChoices] = useState({});
-  const [mtimeEnabled, setMtimeEnabled] = useState(false);
+  const [mtimeEnabled, setMtimeEnabled] = useState(() => {
+    try { return localStorage.getItem('pme.updateFileMtime.v1') === 'true'; } catch { return false; }
+  });
+  function toggleMtimeEnabled(checked) {
+    setMtimeEnabled(checked);
+    try { localStorage.setItem('pme.updateFileMtime.v1', checked ? 'true' : 'false'); } catch {}
+  }
   const [resolvingZones, setResolvingZones] = useState(false);
   const zoneGeneration = useRef(0);
   const historyController = useRef(null);
@@ -1208,7 +1248,7 @@ function App() {
         chosenInstant: nextZoneChoices[photo.uri],
       };
     });
-    const estimates = renameEnabled ? estimateRenames(items, occupiedNames) : {};
+    const estimates = renameEnabled ? estimateRenames(items, occupiedNames, { template: activeRenameTemplate }) : {};
     return createReviewSnapshot(items.map(item => ({ ...item, renameEstimate: estimates[item.photo.uri] })), gpsMode, {
       zoneConfirmed: batchZoneConfirmed || isValidIanaZone(fallbackBatchZone),
       mtimeEnabled,
@@ -1410,20 +1450,109 @@ function App() {
     } catch (e) { if (generation === draftGeneration.current) setDraftMessage(e.message || 'Could not reopen the saved batch.'); }
     finally { draftRunning.current = false; setDraftWorking(false); }
   }
+  function exifToIsoWallTime(value) {
+    const match = /^(\d{4}):(\d\d):(\d\d) (\d\d):(\d\d):(\d\d)$/.exec(String(value || '').trim());
+    return match ? `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}` : null;
+  }
+  function computeBatchRenamePlan(reviewedItems) {
+    if (!renameEnabled || selectionMode !== 'folder' || !activeFolderUri || !renameTemplateCheck.valid || !Array.isArray(reviewedItems) || !reviewedItems.length) {
+      return { byReviewId: {}, planned: [], jpegCount: 0, orfCount: 0 };
+    }
+    const draftUriById = new Map(draftItems.map(item => [item.reviewId, item.uri]));
+    const inputs = reviewedItems.map(item => {
+      const uri = item.uri || draftUriById.get(item.reviewId) || '';
+      const photo = photoLookup.get(uri) || photos.find(p => p.name === item.name) || null;
+      const view = photo ? photoView(photo) : null;
+      const session = view && view.chosen !== '' ? sessionLookup.get(view.chosen)?.session : null;
+      const iso = exifToIsoWallTime(item.corrected);
+      const companionState = !photo ? 'none' : photo.companion === 'none found' ? 'none' : photo.companion === 'ORF candidate' ? 'verified' : 'ambiguous';
+      return {
+        id: item.reviewId,
+        uri: photo?.uri || uri,
+        name: photo?.name || item.name,
+        correctedTime: iso,
+        site: session?.site || '',
+        baselineVerified: Boolean(iso),
+        companionState,
+        companionName: companionState === 'verified' ? (photo?.companionName || null) : null,
+        companionUri: companionState === 'verified' ? (photo?.companionUri || null) : null,
+        pairRecoveryCapable: true,
+      };
+    });
+    const plans = planRenames(inputs, occupiedNames, { template: activeRenameTemplate });
+    const byReviewId = {};
+    const planned = [];
+    let jpegCount = 0, orfCount = 0;
+    for (let i = 0; i < plans.length; i++) {
+      const plan = plans[i], input = inputs[i];
+      const entry = { ...plan, ...input };
+      byReviewId[input.id] = entry;
+      if (plan.status === 'planned' && input.uri) {
+        jpegCount++;
+        if (plan.raw) orfCount++;
+        planned.push(entry);
+      }
+    }
+    return { byReviewId, planned, jpegCount, orfCount };
+  }
+  async function loadRenameHistory() {
+    if (draftOperationBusy() || !Capacitor.isNativePlatform()) return;
+    draftRunning.current = true; setDraftWorking(true); setDraftMessage('');
+    try {
+      const result = await PhotoBrowser.listRenameHistory();
+      setRenameHistory(result.records || []);
+    } catch (e) { setRenameHistory(null); setDraftMessage(e.message || 'Could not load rename history.'); }
+    finally { draftRunning.current = false; setDraftWorking(false); }
+  }
+  async function revertRenames(renameId) {
+    if (!writeAvailable || !renameId || draftOperationBusy() || !Capacitor.isNativePlatform()) return;
+    if (!window.confirm('Revert renamed JPEG and ORF files back to their original names in this folder?\n\nFiles that were moved externally or whose original names are now occupied will be skipped safely.')) return;
+    draftRunning.current = true; setDraftWorking(true); setDraftMessage('');
+    try {
+      const updated = await PhotoBrowser.revertRenameBatch({ renameId, confirmed: true });
+      setRenameResult(prev => prev?.renameId === renameId ? updated : prev);
+      setRenameHistory(prev => Array.isArray(prev) ? prev.map(r => r.renameId === renameId ? updated : r) : prev);
+      const revertedItems = (updated.items || []).filter(item => item.reverted);
+      setDraftMessage(updated.status === 'REVERTED'
+        ? `Reverted ${revertedItems.length} renamed photo(s) back to their original names. Rescan the folder to refresh the list.`
+        : `Reverted ${revertedItems.length} photo(s); some files could not be reverted (check details below).`);
+      if (revertedItems.length > 0 && photos.length > 0) {
+        requireRescan(new Set(photos.map(p => p.uri)), 'Filenames were reverted. Rescan the folder to refresh photo names.');
+      }
+    } catch (e) {
+      setDraftMessage(e.message || 'Could not revert filenames.');
+    } finally { draftRunning.current = false; setDraftWorking(false); }
+  }
   async function applyReviewedBatch() {
     const reviewed = batchReview;
     if (!writeAvailable || !reviewed || draftOperationBusy() || !Capacitor.isNativePlatform()) return;
-    const message = formatApplyConfirmation(reviewed.items, { autoCleanupBackup });
+    const renamePlan = computeBatchRenamePlan(reviewed.items);
+    const renameSummary = renamePlan.jpegCount > 0 ? { jpegCount: renamePlan.jpegCount, orfCount: renamePlan.orfCount } : null;
+    const message = formatApplyConfirmation(reviewed.items, { autoCleanupBackup, renameSummary, mtimeEnabled });
     if (!window.confirm(message)) return;
     ownBatchAwait.current = true; draftRunning.current = true; batchWritingRef.current = true;
-    setDraftWorking(true); setBatchWriting(true); setBatchStopping(false); setBatchProgress(0); setBatchTotal(reviewed.items.length); setBatchResult(null); setBatchHistory(null); setDraftMessage('');
+    setDraftWorking(true); setBatchWriting(true); setBatchStopping(false); setBatchProgress(0); setBatchTotal(reviewed.items.length); setBatchResult(null); setRenameResult(null); setBatchHistory(null); setDraftMessage('');
+    let renameTargets = [];
     try {
       const result = await mutateReviewedSources('batch', reviewed.items,
-        mutationId => PhotoBrowser.applyBatchReview({ batchId: reviewed.batchId, reviewToken: reviewed.reviewToken, confirmed: true, mutationId, removeBackupAfterApply: autoCleanupBackup }));
+        mutationId => PhotoBrowser.applyBatchReview({ batchId: reviewed.batchId, reviewToken: reviewed.reviewToken, confirmed: true, mutationId, removeBackupAfterApply: autoCleanupBackup, updateFileMtime: mtimeEnabled }));
       const checked = validateBatchResult(result, reviewed.items);
       setBatchResult({
         reviewed: reviewed.items, items: checked?.items || [], uncertain: !checked, preflightStop: checked?.preflightStop,
       });
+      if (checked && renamePlan.planned.length > 0) {
+        const okStatuses = new Set(['COMMITTED', 'ALREADY_COMMITTED', 'NO_CHANGE']);
+        const okIds = new Set((checked.items || []).filter(item => okStatuses.has(item.status)).map(item => item.reviewId));
+        renameTargets = renamePlan.planned.filter(entry => okIds.has(entry.id)).map(entry => ({
+          reviewId: entry.id,
+          jpegUri: entry.uri,
+          originalJpegName: entry.name,
+          targetJpegName: entry.jpeg,
+          companionUri: entry.companionUri,
+          originalOrfName: entry.companionName,
+          targetOrfName: entry.raw,
+        }));
+      }
       const messages = {
         PREFLIGHT_STOP: 'Review the affected photo below.',
         NEEDS_RECOVERY: 'The batch stopped. Check the affected photo’s write record and restore if needed.',
@@ -1438,6 +1567,21 @@ function App() {
     } finally {
       ownBatchAwait.current = false; batchWritingRef.current = false;
       try { await loadDrafts(); } catch { setDraftMessage('Could not refresh saved drafts. Check write records before trying again.'); }
+      if (renameTargets.length > 0 && activeFolderUri) {
+        try {
+          setDraftMessage(`Renaming ${renameTargets.length} photo(s)…`);
+          const renamed = await PhotoBrowser.applyFolderRenames({ folderUri: activeFolderUri, confirmed: true, items: renameTargets });
+          setRenameResult(renamed);
+          const okCount = (renamed.items || []).filter(item => item.status === 'RENAMED').length;
+          const warnCount = (renamed.items || []).filter(item => !['RENAMED', 'UNCHANGED'].includes(item.status)).length;
+          setDraftMessage(`Edits finished. Renamed ${okCount} photo(s)${warnCount ? `; ${warnCount} skipped or need review` : ''}. Rescan the folder to see updated names.`);
+          if (okCount > 0 || warnCount > 0) {
+            requireRescan(new Set(renameTargets.map(t => t.jpegUri)), 'Photos were renamed. Rescan the folder to refresh filenames.');
+          }
+        } catch (renameErr) {
+          setDraftMessage(`Edits finished, but renaming failed: ${renameErr.message || 'check folder access'}.`);
+        }
+      }
       draftRunning.current = false; setDraftWorking(false); setBatchWriting(false); setBatchStopping(false);
       ownSourceMutation.current = false;
     }
@@ -1852,7 +1996,7 @@ function App() {
           {resolvingZones && <button onClick={() => { zoneGeneration.current++; setResolvingZones(false); }}>Cancel offset resolution</button>}
           {checkingHistory ? <button onClick={() => historyController.current?.abort()}>Cancel history check</button> : <button onClick={checkHistory}>Check local edit history</button>}
         </div>
-        <label className="check"><input type="checkbox" checked={mtimeEnabled} onChange={e => setMtimeEnabled(e.target.checked)}/> Show estimated file modification times in the preview only.</label>
+        <label className="check"><input type="checkbox" checked={mtimeEnabled} onChange={e => toggleMtimeEnabled(e.target.checked)}/> Update file modified time to match corrected capture time (where storage allows).</label>
       </div></details>
       {sessions.length > 0 && !pairingIncomplete && !assignmentPaused && photos.some(photo => !rescanRequired.has(photo.uri)) &&
         <p className="photo-drag-help">Drag a photo by its handle to a session or Unassigned, or open its thumbnail and choose an assignment.</p>}
@@ -1926,11 +2070,45 @@ function App() {
           </div>
           <label>EXIF GPS policy<select value={gpsMode} disabled={draftWorking} onChange={e => setGpsMode(e.target.value)}><option value="replace">Replace EXIF GPS with session coordinates</option><option value="keep">Keep existing EXIF GPS</option></select></label>
           <label className="check"><input type="checkbox" disabled={draftWorking} checked={allowMissingExif} onChange={e => toggleAllowMissingExif(e.target.checked)}/> Allow missing EXIF data in original photos (use estimated or dive start time and dismiss missing-EXIF warnings)</label>
+          {writeAvailable && <label className="check"><input type="checkbox" disabled={draftWorking} checked={mtimeEnabled} onChange={e => toggleMtimeEnabled(e.target.checked)}/> Update file modified time to match corrected capture time (where storage allows)</label>}
           {writeAvailable && <label className="check"><input type="checkbox" disabled={draftWorking} checked={autoCleanupBackup} onChange={e => toggleAutoCleanupBackup(e.target.checked)}/> Remove original backup automatically after each verified edit (saves storage; cannot restore afterwards)</label>}
-          <details className="advanced-options"><summary>Preview-only options</summary>
-            <label className="check"><input type="checkbox" checked={renameEnabled} disabled={selectionMode === 'files'} onChange={e => setRenameEnabled(e.target.checked)}/> Show estimated filenames in the preview only</label>
-            <small>Filename estimates require a folder scan. Android may hide existing EXIF GPS coordinates in the preview until verified original access runs.</small>
-          </details>
+          <div className="rename-config">
+            <label className="check"><input type="checkbox" checked={renameEnabled} disabled={selectionMode === 'files' || draftWorking} onChange={e => toggleRenameEnabled(e.target.checked)}/> Rename photos after applying edits (JPEG + matching ORF · folder selection only)</label>
+            {selectionMode === 'files' && <small>Choose a photo folder to enable filename renaming.</small>}
+            {renameEnabled && selectionMode === 'folder' && (() => {
+              const samplePhoto = photos.find(p => photoView(p).chosen !== '') || photos[0] || null;
+              const sampleView = samplePhoto ? photoView(samplePhoto) : null;
+              const sampleSession = sampleView && sampleView.chosen !== '' ? sessionLookup.get(sampleView.chosen)?.session : null;
+              const sampleTime = sampleView?.corrected || (sampleSession ? diveStartWallTime(sampleSession, siteZone.trim() || deviceZone, deviceZone) : null) || '2025-12-03T10:00:00';
+              const sampleInput = {
+                id: 'sample',
+                name: samplePhoto?.name || 'P4170211.JPG',
+                correctedTime: sampleTime,
+                site: sampleSession?.site || 'Blue Corner',
+                baselineVerified: true,
+                companionState: samplePhoto?.companion === 'ORF candidate' ? 'verified' : samplePhoto ? 'none' : 'verified',
+                companionName: samplePhoto ? (samplePhoto.companion === 'ORF candidate' ? samplePhoto.companionName : null) : 'P4170211.ORF',
+                pairRecoveryCapable: true,
+              };
+              const samplePlan = renameTemplateCheck.valid ? planRenames([sampleInput], [], { template: activeRenameTemplate })[0] : null;
+              return <div className="rename-template-box">
+                <label>Filename format<select value={renamePreset} disabled={draftWorking} onChange={e => changeRenamePreset(e.target.value)}>
+                  {RENAME_PRESETS.map(preset => <option key={preset.id} value={preset.id}>{preset.label}</option>)}
+                  <option value="custom">Custom template…</option>
+                </select></label>
+                {renamePreset === 'custom' && <>
+                  <label>Custom template (without extension)<input type="text" value={customRenameTemplate} disabled={draftWorking} maxLength="120" placeholder="IMG_{YYYY}{MM}{DD}_{HH}{mm}{ss}_{seq3}" onChange={e => changeCustomRenameTemplate(e.target.value)}/></label>
+                  <div className="token-chips" aria-label="Insert filename token">{RENAME_TOKENS.map(token => <button key={token} type="button" disabled={draftWorking} onClick={() => changeCustomRenameTemplate(customRenameTemplate + token)}>{token}</button>)}</div>
+                </>}
+                {!renameTemplateCheck.valid
+                  ? <small className="error">{renameTemplateCheck.reason}</small>
+                  : samplePlan?.status === 'skip'
+                    ? <small className="error">{samplePlan.reason}</small>
+                    : <small>Preview: <strong>{sampleInput.name}</strong> → <strong>{samplePlan?.jpeg}</strong>{samplePlan?.raw ? ` (+ ${samplePlan.raw})` : ''}</small>}
+              </div>;
+            })()}
+          </div>
+          <small>Android may hide existing EXIF GPS coordinates in the preview until verified original access runs.</small>
         </div>
         <div className="actions">
           {Capacitor.isNativePlatform() && <button className="primary review-cta" onClick={prepareAndReviewAll} disabled={!assignedPhotoCount || pairingIncomplete || rescanRequired.size > 0 || draftWorking || checkingOriginal || scanning || updatingAccess}>{quickStep ? 'Preparing…' : `Prepare & Review ${assignedPhotoCount} photo(s)`}</button>}
@@ -1967,7 +2145,13 @@ function App() {
     })()}
     {Capacitor.isNativePlatform() && <>
       {draftStorageWarning && <p className="error" role="alert">{draftStorageWarning}</p>}
-      {batchReview && <section className="reviewed-batch-card" aria-label="Reviewed batch"><h3>Ready to apply · {batchReview.items.length} photo(s)</h3><p>Filenames stay the same. {autoCleanupBackup ? 'Original backups will be removed automatically after each verified edit.' : 'Verified original backups will be kept in this app until removed.'}</p>{batchReview.items.some(item => item.warnings?.length > 0) && <p className="error">{batchReview.items.reduce((total, item) => total + (item.warnings?.length || 0), 0)} metadata warning(s) — expand below to inspect before applying.</p>}<details><summary>Inspect prepared changes · {batchReview.items.length} photo(s)</summary><ul className="sessions">{batchReview.items.map(result => <li key={result.reviewId}><div><strong>{result.name}</strong><span>{result.batchState === 'COMMITTED' ? 'Already edited and checked' : result.batchState === 'NO_CHANGE' ? 'Already checked · no changes needed' : result.status === 'NO_CHANGE' ? 'No changes needed' : 'Prepared change'} · {result.corrected} · {result.offset}</span><DraftDetails result={result}/>{result.warnings?.map(warning => <span key={warning} className="error">May remove {warning} metadata</span>)}</div></li>)}</ul></details>{writeAvailable ? <><label className="auto-cleanup-toggle"><input type="checkbox" disabled={draftWorking} checked={autoCleanupBackup} onChange={e => toggleAutoCleanupBackup(e.target.checked)}/> Remove original backup automatically after each verified edit (saves storage; cannot restore afterwards)</label><button className="primary review-cta" onClick={applyReviewedBatch} disabled={draftWorking}>Apply reviewed edits</button></> : <p>{writeUnavailableReason ? `${writeUnavailableReason}.` : 'Apply is unavailable in this build.'}</p>}</section>}
+      {batchReview && (() => {
+        const renamePlan = computeBatchRenamePlan(batchReview.items);
+        return <section className="reviewed-batch-card" aria-label="Reviewed batch"><h3>Ready to apply · {batchReview.items.length} photo(s)</h3><p>{renamePlan.jpegCount > 0 ? `Will rename ${renamePlan.jpegCount} JPEG(s)${renamePlan.orfCount ? ` + ${renamePlan.orfCount} ORF(s)` : ''} after verified edits. ` : 'Filenames stay the same. '}{mtimeEnabled ? 'File modified times will update where supported. ' : ''}{autoCleanupBackup ? 'Original backups will be removed automatically after each verified edit.' : 'Verified original backups will be kept in this app until removed.'}</p>{batchReview.items.some(item => item.warnings?.length > 0) && <p className="error">{batchReview.items.reduce((total, item) => total + (item.warnings?.length || 0), 0)} metadata warning(s) — expand below to inspect before applying.</p>}<details><summary>Inspect prepared changes · {batchReview.items.length} photo(s)</summary><ul className="sessions">{batchReview.items.map(result => {
+          const rPlan = renamePlan.byReviewId[result.reviewId];
+          return <li key={result.reviewId}><div><strong>{result.name}</strong><span>{result.batchState === 'COMMITTED' ? 'Already edited and checked' : result.batchState === 'NO_CHANGE' ? 'Already checked · no changes needed' : result.status === 'NO_CHANGE' ? 'No changes needed' : 'Prepared change'} · {result.corrected} · {result.offset}</span>{rPlan && <span>Rename: {rPlan.status === 'planned' ? `${result.name} → ${rPlan.jpeg}${rPlan.raw ? ` (+ ${rPlan.raw})` : ''}` : rPlan.status === 'unchanged' ? 'unchanged (already matches template)' : `skipped (${rPlan.reason})`}</span>}<DraftDetails result={result}/>{result.warnings?.map(warning => <span key={warning} className="error">May remove {warning} metadata</span>)}</div></li>;
+        })}</ul></details>{writeAvailable ? <><label className="auto-cleanup-toggle"><input type="checkbox" disabled={draftWorking} checked={autoCleanupBackup} onChange={e => toggleAutoCleanupBackup(e.target.checked)}/> Remove original backup automatically after each verified edit (saves storage; cannot restore afterwards)</label><button className="primary review-cta" onClick={applyReviewedBatch} disabled={draftWorking || (renameEnabled && selectionMode === 'folder' && !renameTemplateCheck.valid)}>Apply reviewed edits</button></> : <p>{writeUnavailableReason ? `${writeUnavailableReason}.` : 'Apply is unavailable in this build.'}</p>}</section>;
+      })()}
       {writeAvailable && !editNotificationsEnabled && <div className="actions"><p>Photo-edit notifications are disabled. Edits can continue in the background; return here to stop them or check progress.</p><button onClick={async () => {
         try {
           const result = await PhotoBrowser.requestEditNotifications();
@@ -1994,8 +2178,10 @@ function App() {
           batchResult.preflightStop && item.batchState === 'NO_CHANGE' ? 'Previously checked · no changes needed' : '';
         const label = outcome ? labels[outcome.status] || 'Check write record' : batchResult.uncertain ? 'Status unknown · check write record'
           : previouslyCompleted || (stoppedHere ? 'Needs review' : 'Not processed');
-        return <li key={item.reviewId}><div><strong>{item.name}</strong><span>{label}</span>{reason && <span>{reason}</span>}{outcome?.gallery && <span>{outcome.gallery === 'SCANNED' ? 'Gallery scan completed' : 'Gallery refresh could not be confirmed · it may show old details'}</span>}</div></li>;
-      })}</ul></section>}
+        const renamed = renameResult?.items?.find(entry => entry.reviewId === item.reviewId || entry.originalJpegName === item.name);
+        const mtimeLabel = outcome?.mtime === 'UPDATED' ? 'File modified time updated and verified' : outcome?.mtime === 'UNCHANGED' ? 'File modified time already matched' : outcome?.mtime === 'UNAVAILABLE' ? 'File modified time could not be updated on this storage provider' : '';
+        return <li key={item.reviewId}><div><strong>{item.name}</strong><span>{label}</span>{reason && <span>{reason}</span>}{mtimeLabel && <span>{mtimeLabel}</span>}{outcome?.gallery && <span>{outcome.gallery === 'SCANNED' ? 'Gallery scan completed' : 'Gallery refresh could not be confirmed · it may show old details'}</span>}{renamed && <span>{renamed.reverted ? `Reverted to ${renamed.originalJpegName}${renamed.originalOrfName ? ` (+ ${renamed.originalOrfName})` : ''}` : renamed.status === 'RENAMED' ? `Renamed to ${renamed.actualJpegName}${renamed.actualOrfName ? ` (+ ${renamed.actualOrfName})` : ''}` : renamed.status === 'UNCHANGED' ? 'Filename unchanged' : `Rename: ${renamed.reason || renamed.status}`}</span>}</div></li>;
+      })}</ul>{renameResult && renameResult.status !== 'NO_CHANGES' && renameResult.status !== 'REVERTED' && <div className="actions"><button type="button" disabled={draftWorking} onClick={() => revertRenames(renameResult.renameId)}>Revert renames from this batch</button></div>}</section>}
       {snapshot && draftOutcomeFiles.length > 0 && (() => {
         const hasTzError = draftOutcomeFiles.some(file => /site timezone|repeated time/i.test(draftOutcomes[file.source.uri]?.error || ''));
         const hasMissingExifError = !allowMissingExif && draftOutcomeFiles.some(file => /original capture time|Original capture tag is missing/i.test(draftOutcomes[file.source.uri]?.error || ''));
@@ -2029,6 +2215,7 @@ function App() {
         <button onClick={refreshSavedDrafts} disabled={draftWorking}>Refresh saved drafts</button>
         <button onClick={reviewPreparedBatch} disabled={draftWorking || batchSelection.length === 0 || batchSelection.length > 256}>Review selected drafts</button>
         <button onClick={loadBatchHistory} disabled={draftWorking}>Check saved batches</button>
+        <button onClick={loadRenameHistory} disabled={draftWorking}>Check rename history</button>
       </div>
       {batchSelection.length > 256 && <p className="error">Choose no more than 256 drafts at a time.</p>}
       {draftItems.length > 0 && <><p>Known private draft files: {bytesLabel(sumKnownBytes(draftItems, 'bytes'))} · Original backup files: {bytesLabel(sumKnownBytes(draftItems.filter(item => item.hasBackupFile), 'backupBytes'))}. These are file sizes, not all app storage; an inventory does not verify that a backup can be restored.</p><p>Backups stay in the app until you remove them. Removing the app also removes its backups.</p>{(incompleteDrafts.length > 0 || checkableDrafts.length > 1 || checkedDraftIds.length > 0) && <div className="actions" aria-label="Batch draft selection">{incompleteDrafts.length > 0 && <button type="button" disabled={draftWorking} onClick={removeIncompleteDrafts}>Remove incomplete preparations ({incompleteDrafts.length})</button>}{checkableDrafts.length > 1 && <button type="button" disabled={draftWorking} onClick={checkAllSavedDrafts}>Check all saved drafts ({checkableDrafts.length})</button>}{checkingAllDrafts && draftProgress && <button type="button" onClick={cancelDrafts}>Stop checking</button>}{checkedDraftIds.length > 0 && <button type="button" disabled={draftWorking || checkedDraftIds.slice(0, 256).every(id => batchSelection.includes(id))} onClick={() => { setBatchReview(null); setBatchSelection(checkedDraftIds.slice(0, 256)); }}>{checkedDraftIds.length > 256 ? 'Select first 256 checked' : `Select all checked (${checkedDraftIds.length})`}</button>}{batchSelection.length > 0 && <button type="button" disabled={draftWorking} onClick={() => { setBatchReview(null); setBatchSelection([]); }}>Clear selection ({batchSelection.length})</button>}</div>}<PagedRows items={draftItems} label="Saved private drafts" render={item => {
@@ -2061,6 +2248,14 @@ function App() {
         const labels = { PENDING: 'No completed edit recorded', NO_CHANGE: 'No changes were needed', COMMITTED: 'Edited and checked', COMMITTED_RESULT_MISSING: 'Edit checked · result record incomplete', NEEDS_RECOVERY: 'Check write record and restore if needed', RESTORED: 'Original restored', ABORTED: 'Unstarted write closed', CLEANUP_INTERRUPTED: 'Backup removal interrupted', CLEANED: 'Backup removed', EDITED_CLEANUP_INTERRUPTED: 'Edited photo · backup removal interrupted', EDITED_BACKUP_REMOVED: 'Edited photo · backup removed', NEEDS_REVIEW: 'Record needs review' };
         return <li key={photo.reviewId}><div><strong>{photo.name || `Photo ${photo.reviewId.slice(0, 8)}`}</strong><span>{labels[photo.state] || 'Record needs review'}</span></div></li>;
       })}</ul></>}</details>)}</section>}
+      {renameHistory && <section aria-label="Rename history"><h3>Rename history</h3>{renameHistory.length === 0 ? <p>No rename batches recorded yet.</p> : renameHistory.map(record => {
+        const renamedCount = (record.items || []).filter(item => item.status === 'RENAMED' || item.status === 'AUTO_SUFFIXED' || item.status === 'ORF_AUTO_SUFFIXED' || item.status === 'JPEG_ONLY_ORF_FAILED').length;
+        const canRevert = record.status !== 'REVERTED' && renamedCount > 0;
+        return <details key={record.renameId}><summary>Rename {record.renameId.slice(0, 8)} · {renamedCount} file(s) · {record.status === 'REVERTED' ? 'Reverted' : record.status === 'PARTIAL_REVERT' ? 'Partially reverted' : 'Applied'}</summary>
+          {canRevert && writeAvailable && <div className="actions"><button type="button" disabled={draftWorking} onClick={() => revertRenames(record.renameId)}>Revert renames</button></div>}
+          <ul className="sessions">{(record.items || []).map((item, idx) => <li key={`${record.renameId}-${idx}`}><div><strong>{item.originalJpegName}</strong><span>{item.reverted ? `Reverted back to ${item.originalJpegName}` : item.actualJpegName ? `→ ${item.actualJpegName}${item.actualOrfName ? ` (+ ${item.actualOrfName})` : ''}` : item.status}{item.reason ? ` · ${item.reason}` : ''}{item.revertNote ? ` · ${item.revertNote}` : ''}</span></div></li>)}</ul>
+        </details>;
+      })}</section>}
     </section>}
   </main>;
 }

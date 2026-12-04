@@ -1,5 +1,17 @@
 # M0a status — updated 2026-12-04
 
+## Opt-in configurable photo renaming and file modification time (`mtime`) — 2026-12-04
+
+At the user's direction to enable practical Android-native renaming and file modification time updates (opt-in, off by default, with verified pre/post checks, per-photo status reporting, and revert support):
+- **Configurable folder-mode photo renaming (`src/rename-plan.js`, `SafRenameManager.java`, `PhotoBrowserPlugin.java`, `web/main.jsx`)**:
+  - `planRenames()` supports built-in presets (`IMG_YYYYMMDD_HHMMSS_001` and `YYYYMMDD_HHMMSS_OriginalName`) plus user-typed custom templates with tokens `{YYYY}`, `{MM}`, `{DD}`, `{HH}`, `{mm}`, `{ss}`, `{orig}`, `{site}`, `{seq3}`, `{seq}`, strict filename validation/sanitization, and automatic `_001` collision fallback while preserving original JPEG/ORF extensions.
+  - `SafRenameManager` performs live folder child listing and collision checks, renames JPEG and unambiguous matching `.ORF` companions via `DocumentsContract.renameDocument`, queries actual post-rename display names (explicitly catching and flagging any SAF auto-suffixing or partial ORF failure), refreshes MediaScanner, and writes SHA-256 checksummed revert records (`rename-history/*.rename`) so any batch can be reverted back to original names from **Batch results** or **Check rename history**.
+- **Opt-in file modification time (`PhotoMtimeUpdater.java`, `JpegModificationTime.java`, `AndroidBatchWorkflow.java`, `ConfirmedBatchService.java`)**:
+  - `exifInternalRelease` now builds and packages the 16 KB-aligned `libpme_mtime.so` (`futimens`) while keeping `BuildConfig.MTIME_PROTOTYPE = false` so isolated timestamp-transaction experiments remain gated.
+  - When the user ticks **Update file modified time to match corrected capture time** (`pme.updateFileMtime.v1`), `ConfirmedBatchService` runs `PhotoMtimeUpdater` after each verified `COMMITTED`, `ALREADY_COMMITTED`, or `NO_CHANGE` photo (prior to MediaScanner refresh and backup cleanup): trying SAF descriptor `futimens` → MediaStore writable descriptor `futimens` → verified primary-storage `Files.setLastModifiedTime`, verifying unchanged bytes and second-level readback, and reporting `UPDATED`, `UNCHANGED`, or `UNAVAILABLE` per photo without ever failing an already-committed EXIF edit.
+
+All 166 JavaScript tests, 120 Android host tests (including new `SafRenameManagerTest` and `PhotoMtimeUpdaterTest`), Android instrumentation test compilation, and headless Chromium UI checks passed; signed non-debuggable internal candidate version code 15 (`1.0-exif-internal.14`) was built, verified and installed over version 14 on the phone.
+
 ## Post-Apply automatic backup cleanup fix and concise Apply confirmation dialog — 2026-12-04
 
 Following dogfooding feedback on version 13 where **Batch results** still reported `"backup retained"` even when **Remove original backup automatically** was checked, and the **Apply reviewed edits** confirmation prompt appeared as one dense paragraph:

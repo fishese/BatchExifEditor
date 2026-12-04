@@ -90,6 +90,7 @@ public final class PhotoBrowserPlugin extends Plugin {
         JSObject response = new JSObject();
         response.put("reviewId", review.source.id);
         response.put("name", review.source.sourceName);
+        response.put("uri", review.source.sourceUri);
         response.put("status", review.status.name());
         response.put("original", review.time.original);
         response.put("corrected", review.time.corrected);
@@ -296,6 +297,7 @@ public final class PhotoBrowserPlugin extends Plugin {
         if (activity == null) { call.reject("Return to the app before confirming edits"); return; }
         String mutationId = call.getString("mutationId");
         boolean removeBackupAfterApply = Boolean.TRUE.equals(call.getBoolean("removeBackupAfterApply"));
+        boolean updateFileMtime = Boolean.TRUE.equals(call.getBoolean("updateFileMtime"));
         activity.runOnUiThread(() -> {
             if (!SOURCE_MUTATIONS.claim(mutationId)) {
                 call.reject("The edit expired. Check saved batches and review it again.");
@@ -305,7 +307,7 @@ public final class PhotoBrowserPlugin extends Plugin {
                 if (getActivity() != activity || activity.isFinishing() || activity.isDestroyed()
                         || !(activity instanceof MainActivity) || !((MainActivity) activity).isResumedForBatchStart())
                     throw new IllegalStateException("Return to the app before confirming edits");
-                ConfirmedBatchService.startConfirmed(activity, batchId, token, removeBackupAfterApply).whenComplete((result, failure) -> {
+                ConfirmedBatchService.startConfirmed(activity, batchId, token, removeBackupAfterApply, updateFileMtime).whenComplete((result, failure) -> {
                     SOURCE_MUTATIONS.finish(mutationId);
                     if (failure != null) call.reject("The batch could not finish. Check saved batches and write records before trying again.");
                     else call.resolve(result);
@@ -1047,7 +1049,7 @@ public final class PhotoBrowserPlugin extends Plugin {
                     }
                 }
                 Map<String, Integer> rawCounts = new HashMap<>(), jpegCounts = new HashMap<>();
-                Map<String, String> rawNames = new HashMap<>();
+                Map<String, String> rawNames = new HashMap<>(), rawIds = new HashMap<>();
                 for (Item candidate : items) {
                     int dot = candidate.name.lastIndexOf('.');
                     if (dot < 0) continue;
@@ -1055,7 +1057,7 @@ public final class PhotoBrowserPlugin extends Plugin {
                     String stemKey = candidate.name.substring(0, dot).toLowerCase(Locale.ROOT);
                     Map<String, Integer> counts = extension.equals(".orf") ? rawCounts : (extension.equals(".jpg") || extension.equals(".jpeg")) ? jpegCounts : null;
                     if (counts != null) counts.put(stemKey, counts.containsKey(stemKey) ? counts.get(stemKey) + 1 : 1);
-                    if (extension.equals(".orf")) rawNames.put(stemKey, candidate.name);
+                    if (extension.equals(".orf")) { rawNames.put(stemKey, candidate.name); rawIds.put(stemKey, candidate.id); }
                 }
                 List<String> orphanRaws = new ArrayList<>();
                 for (Item candidate : items) {
@@ -1074,7 +1076,11 @@ public final class PhotoBrowserPlugin extends Plugin {
                     int matches = rawCounts.containsKey(stem) ? rawCounts.get(stem) : 0;
                     int matchingJpegs = jpegCounts.containsKey(stem) ? jpegCounts.get(stem) : 0;
                     photo.put("companion", matches == 0 ? "none found" : matches == 1 && matchingJpegs == 1 ? "ORF candidate" : "ambiguous ORF");
-                    if (matches == 1 && matchingJpegs == 1) photo.put("companionName", rawNames.get(stem));
+                    if (matches == 1 && matchingJpegs == 1) {
+                        photo.put("companionName", rawNames.get(stem));
+                        String rawId = rawIds.get(stem);
+                        if (rawId != null) photo.put("companionUri", DocumentsContract.buildDocumentUriUsingTree(tree, rawId).toString());
+                    }
                     photo.put("history", "unchecked");
                     readMetadata(photo, uri);
                     photos.put(photo);
@@ -1083,5 +1089,112 @@ public final class PhotoBrowserPlugin extends Plugin {
                 JSObject response = new JSObject(); response.put("photos", photos); response.put("orphanRaws", orphans); response.put("occupiedNames", occupiedNames); response.put("folder", treeId); response.put("folderUri", tree.toString()); response.put("persisted", persisted); call.resolve(response);
             } catch (Exception e) { call.reject("Could not scan the folder. Check that it is available and choose it again.", e); }
         }).start();
+    }
+    private SafRenameManager renameManager() throws IOException {
+        Path dir = getContext().getFilesDir().toPath().resolve("rename-history");
+        return new SafRenameManager(dir, SafRenameManager.androidFolderOps(getContext()));
+    }
+    private static JSObject renameRecordJson(SafRenameManager.BatchRecord record) {
+        JSObject obj = new JSObject();
+        obj.put("renameId", record.renameId);
+        obj.put("createdAt", record.createdAt);
+        obj.put("folderUri", record.folderUri);
+        obj.put("status", record.status);
+        JSArray arr = new JSArray();
+        for (SafRenameManager.RecordItem item : record.items) {
+            JSObject row = new JSObject();
+            if (item.reviewId != null) row.put("reviewId", item.reviewId);
+            row.put("originalJpegName", item.originalJpegName);
+            row.put("targetJpegName", item.targetJpegName);
+            if (item.actualJpegName != null) row.put("actualJpegName", item.actualJpegName);
+            if (item.originalJpegUri != null) row.put("originalJpegUri", item.originalJpegUri);
+            if (item.newJpegUri != null) row.put("newJpegUri", item.newJpegUri);
+            if (item.originalOrfName != null) row.put("originalOrfName", item.originalOrfName);
+            if (item.targetOrfName != null) row.put("targetOrfName", item.targetOrfName);
+            if (item.actualOrfName != null) row.put("actualOrfName", item.actualOrfName);
+            if (item.originalOrfUri != null) row.put("originalOrfUri", item.originalOrfUri);
+            if (item.newOrfUri != null) row.put("newOrfUri", item.newOrfUri);
+            row.put("status", item.status);
+            if (item.reason != null) row.put("reason", item.reason);
+            row.put("reverted", item.reverted);
+            if (item.revertNote != null) row.put("revertNote", item.revertNote);
+            arr.put(row);
+        }
+        obj.put("items", arr);
+        return obj;
+    }
+    @PluginMethod public void applyFolderRenames(PluginCall call) {
+        String reason = OriginalPhotoEditing.unavailableReason(Build.VERSION.SDK_INT, BuildConfig.WRITE_ACCEPTANCE);
+        if (reason != null) { call.reject(reason); return; }
+        if (!Boolean.TRUE.equals(call.getBoolean("confirmed"))) { call.reject("Confirm renaming before changing filenames"); return; }
+        String folderUri = call.getString("folderUri");
+        JSArray rawItems = call.getArray("items");
+        if (folderUri == null || !folderUri.startsWith("content://") || rawItems == null || rawItems.length() == 0) {
+            call.reject("Select an internal folder with planned renames"); return;
+        }
+        synchronized (draftLock) {
+            if (draftThread != null) { call.reject("Another draft or rename operation is already running"); return; }
+            draftThread = new Thread(() -> {
+                try {
+                    List<SafRenameManager.RenameRequest> requests = new ArrayList<>();
+                    for (int i = 0; i < rawItems.length(); i++) {
+                        JSONObject row = rawItems.getJSONObject(i);
+                        String compName = row.isNull("originalOrfName") ? null : row.optString("originalOrfName", null);
+                        String compUri = row.isNull("companionUri") ? null : row.optString("companionUri", null);
+                        String targetOrf = row.isNull("targetOrfName") ? null : row.optString("targetOrfName", null);
+                        String revId = row.isNull("reviewId") ? null : row.optString("reviewId", null);
+                        requests.add(new SafRenameManager.RenameRequest(
+                            revId,
+                            row.optString("jpegUri", ""),
+                            row.optString("originalJpegName", ""),
+                            row.optString("targetJpegName", ""),
+                            compUri,
+                            compName,
+                            targetOrf
+                        ));
+                    }
+                    SafRenameManager.BatchRecord record = renameManager().applyBatch(folderUri, requests);
+                    JSObject response = renameRecordJson(record);
+                    releaseDraftThread(); call.resolve(response);
+                } catch (InterruptedException cancelled) {
+                    releaseDraftThread(); call.reject("Renaming cancelled");
+                } catch (Exception failed) {
+                    releaseDraftThread(); call.reject("Could not rename files: " + (failed.getMessage() == null ? "check folder access and try again" : failed.getMessage()));
+                } finally { releaseDraftThread(); }
+            });
+            draftThread.start();
+        }
+    }
+    @PluginMethod public void listRenameHistory(PluginCall call) {
+        new Thread(() -> {
+            try {
+                List<SafRenameManager.BatchRecord> records = renameManager().listHistory();
+                JSArray array = new JSArray();
+                for (SafRenameManager.BatchRecord record : records) array.put(renameRecordJson(record));
+                JSObject response = new JSObject(); response.put("records", array);
+                call.resolve(response);
+            } catch (Exception failed) {
+                call.reject("Could not read rename history");
+            }
+        }).start();
+    }
+    @PluginMethod public void revertRenameBatch(PluginCall call) {
+        String reason = OriginalPhotoEditing.unavailableReason(Build.VERSION.SDK_INT, BuildConfig.WRITE_ACCEPTANCE);
+        if (reason != null) { call.reject(reason); return; }
+        if (!Boolean.TRUE.equals(call.getBoolean("confirmed"))) { call.reject("Confirm revert before restoring filenames"); return; }
+        String renameId = call.getString("renameId");
+        synchronized (draftLock) {
+            if (draftThread != null) { call.reject("Another draft or rename operation is already running"); return; }
+            draftThread = new Thread(() -> {
+                try {
+                    SafRenameManager.BatchRecord record = renameManager().revertBatch(renameId);
+                    JSObject response = renameRecordJson(record);
+                    releaseDraftThread(); call.resolve(response);
+                } catch (Exception failed) {
+                    releaseDraftThread(); call.reject("Could not revert renames: " + (failed.getMessage() == null ? "check folder access and try again" : failed.getMessage()));
+                } finally { releaseDraftThread(); }
+            });
+            draftThread.start();
+        }
     }
 }

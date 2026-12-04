@@ -35,7 +35,7 @@ android {
     compileSdk = rootProject.ext.compileSdkVersion
     buildFeatures { buildConfig true }
     if (releaseStateProbe) testBuildType = "release"
-    if (mtimePrototype) {
+    if (mtimePrototype || exifInternalRelease) {
         ndkVersion "27.0.12077973"
         externalNativeBuild {
             cmake {
@@ -97,8 +97,8 @@ if (exifInternalRelease) {
     androidComponents {
         onVariants(selector().withBuildType("release")) { variant ->
             variant.outputs.each { output ->
-                output.versionCode.set(14)
-                output.versionName.set("1.0-exif-internal.13")
+                output.versionCode.set(15)
+                output.versionName.set("1.0-exif-internal.14")
             }
         }
     }

@@ -18,6 +18,8 @@ const editedStatuses = new Set(['COMMITTED', 'ALREADY_COMMITTED']);
 const itemStatuses = new Set([...editedStatuses, 'NO_CHANGE', ...reviewStates]);
 const processingReasons = new Set(['RESULT_RECORD_UNVERIFIED', 'PROCESSING_FAILED', 'INSUFFICIENT_STORAGE']);
 const galleryResults = new Set(['SCANNED', 'UNAVAILABLE', 'TIMED_OUT']);
+const mtimeResults = new Set(['UPDATED', 'UNCHANGED', 'UNAVAILABLE']);
+const mtimeEligibleStatuses = new Set([...editedStatuses, 'NO_CHANGE']);
 const savedEditStates = new Set(['COMMITTED', 'COMMITTED_RESULT_MISSING', 'EDITED_CLEANUP_INTERRUPTED', 'EDITED_BACKUP_REMOVED']);
 const remainingEditStates = new Set(['PENDING', 'COMMITTED_RESULT_MISSING']);
 const reviewablePhotoStates = new Set([...remainingEditStates, 'COMMITTED', 'EDITED_BACKUP_REMOVED', 'NO_CHANGE']);
@@ -29,7 +31,7 @@ const attemptLabels = new Map([
   ['NEEDS_RECOVERY', 'The last attempt stopped and a photo needs its write record checked.'],
 ]);
 
-export function formatApplyConfirmation(items, { autoCleanupBackup = false } = {}) {
+export function formatApplyConfirmation(items, { autoCleanupBackup = false, renameSummary = null, mtimeEnabled = false } = {}) {
   const list = Array.isArray(items) ? items : [];
   const warningCount = list.reduce((total, item) => total + (item.warnings?.length || 0), 0);
   const completedCount = list.filter(item => item.batchState === 'COMMITTED' || item.batchState === 'NO_CHANGE').length;
@@ -38,8 +40,14 @@ export function formatApplyConfirmation(items, { autoCleanupBackup = false } = {
   if (warningCount) lines.push(`• ${warningCount} metadata warning(s) in this review.`);
   if (completedCount) lines.push(`• ${completedCount} photo(s) already completed (will be rechecked).`);
   if (gpsReplacing) lines.push('• EXIF GPS updates may leave older values in other location tags.');
-  lines.push('• Filenames stay unchanged (JPEG & ORF).');
-  lines.push('• File modified times may update on save (no mtime fix).');
+  if (renameSummary && renameSummary.jpegCount > 0) {
+    lines.push(`• Rename ${renameSummary.jpegCount} JPEG(s)${renameSummary.orfCount ? ` + ${renameSummary.orfCount} ORF(s)` : ''} after verified edits (can revert).`);
+  } else {
+    lines.push('• Filenames stay unchanged (JPEG & ORF).');
+  }
+  lines.push(mtimeEnabled
+    ? '• File modified times will update to corrected capture times (where supported).'
+    : '• File modified times may update on save (no mtime fix).');
   lines.push('• Completed photos stay edited if a later photo fails.');
   lines.push(autoCleanupBackup
     ? '• Backups are removed after each verified edit (cannot restore).'
@@ -106,6 +114,7 @@ export function validateBatchResult(result, reviewed) {
     if (Object.hasOwn(item, 'reason') && (!failed || !processingReasons.has(item.reason))) return null;
     if (Object.hasOwn(item, 'gallery') && (!editedStatuses.has(item.status) || !galleryResults.has(item.gallery))) return null;
     if (Object.hasOwn(item, 'backupRemoved') && (!editedStatuses.has(item.status) || typeof item.backupRemoved !== 'boolean')) return null;
+    if (Object.hasOwn(item, 'mtime') && (!mtimeEligibleStatuses.has(item.status) || !mtimeResults.has(item.mtime))) return null;
   }
 
   if (kind === 'FINISHED' && result.items.length !== reviewed.length) return null;

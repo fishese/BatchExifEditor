@@ -94,6 +94,26 @@ final class AndroidBatchWorkflow {
             return GalleryRefresher.refresh(root, operation, guard, context, review.source, review.stagedSha256, review.stagedSize);
         }
     }
+    PhotoMtimeUpdater.Result updateCommittedMtime(EditJournalStore.OperationGuard operation, String id, boolean noChange) throws Exception {
+        journals.requireOperation(root, operation);
+        try (EditJournalStore.Guard guard = journals.acquire(id)) {
+            EditJournalStore.requirePhotoOperation(root, id, operation, guard);
+            PreparedDraftReview review = reviews.readForCleanup(id);
+            if (noChange) {
+                if (review.status != StagedDescriptionVerifier.Status.NO_CHANGE) return PhotoMtimeUpdater.Result.UNAVAILABLE;
+                PhotoMtimeUpdater.Result updated = PhotoMtimeUpdater.update(
+                    context, review.source.sourceUri, review.source.sourceName, review.source.size, review.source.sha256, review.time);
+                if (updated == PhotoMtimeUpdater.Result.UPDATED) PhotoMtimeUpdater.scanPrimaryPath(context, review.source.sourceUri);
+                return updated;
+            }
+            EditJournalStore.State state = journals.read(guard, review).last();
+            if (state != EditJournalStore.State.COMMITTED && state != EditJournalStore.State.COMMITTED_CLEANED) {
+                return PhotoMtimeUpdater.Result.UNAVAILABLE;
+            }
+            return PhotoMtimeUpdater.update(
+                context, review.source.sourceUri, review.source.sourceName, review.stagedSize, review.stagedSha256, review.time);
+        }
+    }
     boolean cleanupCommitted(EditJournalStore.OperationGuard operation, String id) throws Exception {
         journals.requireOperation(root, operation);
         try (EditJournalStore.Guard guard = journals.acquire(id)) {

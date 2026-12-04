@@ -161,3 +161,7 @@ p[role=status]{background:#eef7f5;border-left:3px solid #176c67;color:#174745;bo
 .photo-drag-handle>span{display:grid;place-items:center;width:24px;height:24px;border-radius:5px;background:#184b4b;color:#fff;font-size:1.05rem;line-height:1}
 .photo-group[data-drop-active]{border-color:#16736b;box-shadow:inset 0 0 0 2px #16736b;background:#e7f4ef}
 .photo-drag-preview{position:fixed;inset:0 auto auto 0;z-index:2;max-width:min(220px,90vw);padding:5px 9px;border-radius:7px;background:#184b4b;color:#fff;font-size:.78rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;pointer-events:none}
+.rename-config{display:grid;gap:6px}
+.rename-template-box{display:grid;gap:6px;padding:8px 10px;border:1px solid #d5d0c4;border-radius:8px;background:#faf8f3}
+.token-chips{display:flex;flex-wrap:wrap;gap:4px}
+.token-chips button{padding:3px 7px;min-height:28px;font-size:.75rem;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;border-radius:6px;background:#edf3f2;border-color:#c6d5d3;color:#184b4b}

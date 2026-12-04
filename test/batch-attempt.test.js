@@ -87,7 +87,7 @@ test('live preflight messages require an allowlisted reason, a reviewed photo an
 });
 
 test('live batch completion requires one valid result per photo in review order', () => {
-  const items = [{ ...first, gallery: 'SCANNED', backupRemoved: true }, second, { ...third, backupRemoved: false }];
+  const items = [{ ...first, gallery: 'SCANNED', backupRemoved: true, mtime: 'UPDATED' }, { ...second, mtime: 'UNCHANGED' }, { ...third, backupRemoved: false, mtime: 'UNAVAILABLE' }];
   assert.deepEqual(validateBatchResult(resolved(items), reviewed), { kind: 'FINISHED', items, preflightStop: null });
   for (const malformed of [
     undefined, null, [], {}, { cancelled: false }, { items }, { items, cancelled: 0 },
@@ -101,6 +101,7 @@ test('live batch completion requires one valid result per photo in review order'
     resolved([first, { ...second, gallery: 'SCANNED' }, third]),
     resolved([{ ...first, backupRemoved: 'yes' }, second, third]),
     resolved([first, { ...second, backupRemoved: true }, third]),
+    resolved([{ ...first, mtime: 'BOGUS' }, second, third]),
   ]) {
     assert.equal(validateBatchResult(malformed, reviewed), null);
   }
@@ -159,4 +160,10 @@ test('apply confirmation formats concise bulleted lines with conditional details
   assert.match(autoClean, /• Backups are removed after each verified edit \(cannot restore\)\./);
   assert.doesNotMatch(autoClean, /EXIF GPS updates/);
   assert.doesNotMatch(autoClean, /metadata warning/);
+
+  const withRenameAndMtime = formatApplyConfirmation([
+    { reviewId: 'a', gpsAction: 'keep', batchState: 'PENDING' },
+  ], { autoCleanupBackup: false, renameSummary: { jpegCount: 3, orfCount: 2 }, mtimeEnabled: true });
+  assert.match(withRenameAndMtime, /• Rename 3 JPEG\(s\) \+ 2 ORF\(s\) after verified edits \(can revert\)\./);
+  assert.match(withRenameAndMtime, /• File modified times will update to corrected capture times \(where supported\)\./);
 });

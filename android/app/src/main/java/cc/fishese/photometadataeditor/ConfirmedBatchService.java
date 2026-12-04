@@ -30,25 +30,30 @@ public final class ConfirmedBatchService extends Service {
     private static final class Session {
         final String launchId = java.util.UUID.randomUUID().toString();
         final String batchId, token;
-        final boolean removeBackupAfterApply;
+        final boolean removeBackupAfterApply, updateFileMtime;
         final CompletableFuture<JSObject> completion = new CompletableFuture<>();
         volatile boolean stop, started, finished, timeout;
         volatile int completed, total;
-        Session(String batchId, String token, boolean removeBackupAfterApply) {
-            this.batchId = batchId; this.token = token; this.removeBackupAfterApply = removeBackupAfterApply;
+        Session(String batchId, String token, boolean removeBackupAfterApply, boolean updateFileMtime) {
+            this.batchId = batchId; this.token = token;
+            this.removeBackupAfterApply = removeBackupAfterApply;
+            this.updateFileMtime = updateFileMtime;
         }
     }
     static CompletableFuture<JSObject> startConfirmed(Activity activity, String batchId, String token) {
-        return startConfirmed(activity, batchId, token, false);
+        return startConfirmed(activity, batchId, token, false, false);
     }
     static CompletableFuture<JSObject> startConfirmed(Activity activity, String batchId, String token, boolean removeBackupAfterApply) {
+        return startConfirmed(activity, batchId, token, removeBackupAfterApply, false);
+    }
+    static CompletableFuture<JSObject> startConfirmed(Activity activity, String batchId, String token, boolean removeBackupAfterApply, boolean updateFileMtime) {
         OriginalPhotoEditing.requireAvailable(Build.VERSION.SDK_INT, BuildConfig.WRITE_ACCEPTANCE);
         if (!(activity instanceof MainActivity)
                 || !((MainActivity) activity).isResumedForBatchStart()) throw new IllegalStateException("Visible confirmation required");
         Session session;
         synchronized (LOCK) {
             if (latest != null && !latest.finished) throw new IllegalStateException("An edit is already running");
-            latest = session = new Session(batchId, token, removeBackupAfterApply);
+            latest = session = new Session(batchId, token, removeBackupAfterApply, updateFileMtime);
         }
         try {
             // Only an unguessable, in-memory launch capability crosses the service boundary.
@@ -135,8 +140,14 @@ public final class ConfirmedBatchService extends Service {
                 updateNotification();
                 Map<String, GalleryRefresher.Result> gallery = new HashMap<>();
                 Map<String, Boolean> backupRemoved = new HashMap<>();
+                Map<String, PhotoMtimeUpdater.Result> mtimeResults = new HashMap<>();
                 ConfirmedBatchExecutor.Result result = workflow.execute(session.batchId, () -> session.stop, (operation, item) -> {
                     if (item.status == ConfirmedBatchExecutor.Status.COMMITTED || item.status == ConfirmedBatchExecutor.Status.ALREADY_COMMITTED) {
+                        if (session.updateFileMtime && !Thread.currentThread().isInterrupted()) {
+                            try { mtimeResults.put(item.reviewId, workflow.updateCommittedMtime(operation, item.reviewId, false)); }
+                            catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); mtimeResults.put(item.reviewId, PhotoMtimeUpdater.Result.UNAVAILABLE); }
+                            catch (Exception unavailable) { mtimeResults.put(item.reviewId, PhotoMtimeUpdater.Result.UNAVAILABLE); }
+                        }
                         try { gallery.put(item.reviewId, workflow.refreshCommitted(operation, item.reviewId)); }
                         catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); gallery.put(item.reviewId, GalleryRefresher.Result.UNAVAILABLE); }
                         catch (Exception unavailable) { gallery.put(item.reviewId, GalleryRefresher.Result.UNAVAILABLE); }
@@ -146,6 +157,10 @@ public final class ConfirmedBatchService extends Service {
                             } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
                             catch (Exception unavailable) { /* Retain backup safely for manual cleanup if automatic cleanup could not verify. */ }
                         }
+                    } else if (item.status == ConfirmedBatchExecutor.Status.NO_CHANGE && session.updateFileMtime && !Thread.currentThread().isInterrupted()) {
+                        try { mtimeResults.put(item.reviewId, workflow.updateCommittedMtime(operation, item.reviewId, true)); }
+                        catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); mtimeResults.put(item.reviewId, PhotoMtimeUpdater.Result.UNAVAILABLE); }
+                        catch (Exception unavailable) { mtimeResults.put(item.reviewId, PhotoMtimeUpdater.Result.UNAVAILABLE); }
                     }
                     session.completed++; updateNotification();
                 });
@@ -155,6 +170,7 @@ public final class ConfirmedBatchService extends Service {
                     if (item.reason != null) entry.put("reason", item.reason.name());
                     if (gallery.containsKey(item.reviewId)) entry.put("gallery", gallery.get(item.reviewId).name());
                     if (Boolean.TRUE.equals(backupRemoved.get(item.reviewId))) entry.put("backupRemoved", true);
+                    if (mtimeResults.containsKey(item.reviewId)) entry.put("mtime", mtimeResults.get(item.reviewId).name());
                     items.put(entry);
                 }
                 response = new JSObject(); response.put("cancelled", result.cancelled); response.put("items", items);

@@ -52,12 +52,32 @@ final class JpegModificationTime {
         if (!BuildConfig.MTIME_PROTOTYPE || Build.VERSION.SDK_INT < 29) {
             throw new IOException("Descriptor modification times are unavailable");
         }
-        return applyVerified(descriptor, identity, size, sha256, timestamp);
+        return applyVerified(descriptor, identity, size, sha256, timestamp, true);
+    }
+
+    /**
+     * Opt-in post-EXIF modification-time update for confirmed internal-release writes.
+     * Verifies descriptor identity, regular single-link status, and full JPEG byte hash
+     * before and after futimens, allowing 1-second filesystem timestamp granularity.
+     */
+    static Result applyConfirmedWrite(ParcelFileDescriptor descriptor, DocumentPhotoSource.FileIdentity identity,
+                                      long size, String sha256, long epochMillis) throws Exception {
+        if (descriptor == null || identity == null || identity.inode == 0 || size < 2
+                || sha256 == null || !sha256.matches("[a-f0-9]{64}")) {
+            throw new IllegalArgumentException("Verified JPEG identity required");
+        }
+        if (epochMillis < 0 || epochMillis > MAX_EPOCH_MILLIS) {
+            throw new IllegalArgumentException("Modification time is outside the supported filesystem range");
+        }
+        if (!BuildConfig.WRITE_ACCEPTANCE || Build.VERSION.SDK_INT < 29) {
+            throw new IOException("Descriptor modification times are unavailable");
+        }
+        return applyVerified(descriptor, identity, size, sha256, epochMillis, false);
     }
 
     @RequiresApi(29)
     private static Result applyVerified(ParcelFileDescriptor descriptor, DocumentPhotoSource.FileIdentity identity,
-                                        long size, String sha256, long timestamp) throws Exception {
+                                        long size, String sha256, long timestamp, boolean strictNanos) throws Exception {
         boolean attempted = false;
         try (ParcelFileDescriptor owned = descriptor.dup()) {
             FileDescriptor fd = owned.getFileDescriptor();
@@ -91,8 +111,9 @@ final class JpegModificationTime {
                 checkBytes(fd, size, sha256);
             }
             StructStat readback = checkFile(fd, identity, size);
-            if (readback.st_mtim.tv_sec != timestamp / 1000
-                    || readback.st_mtim.tv_nsec != timestamp % 1000 * 1_000_000) {
+            boolean secMatch = readback.st_mtim.tv_sec == timestamp / 1000;
+            boolean nsecMatch = !strictNanos || readback.st_mtim.tv_nsec == timestamp % 1000 * 1_000_000;
+            if (!secMatch || !nsecMatch) {
                 throw new IOException("Filesystem modification-time readback differs");
             }
             return attempted ? Result.UPDATED : Result.UNCHANGED;
