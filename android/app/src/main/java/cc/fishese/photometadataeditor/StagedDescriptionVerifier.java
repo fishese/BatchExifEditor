@@ -82,13 +82,13 @@ final class StagedDescriptionVerifier {
         if ((provenance != null && captureTime == null) || previous != null && provenance == null) throw new IllegalArgumentException("Provenance needs a capture plan");
         String step = "private copies";
         try {
-            Path directory = privateDirectory.toRealPath(LinkOption.NOFOLLOW_LINKS);
-            if (!Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS) || !Files.isRegularFile(original, LinkOption.NOFOLLOW_LINKS) || !Files.isRegularFile(staged, LinkOption.NOFOLLOW_LINKS)) return new Result(Status.REQUIRES_REVIEW, "Private copies unavailable");
-            Path before = original.toRealPath(LinkOption.NOFOLLOW_LINKS), after = staged.toRealPath(LinkOption.NOFOLLOW_LINKS);
+            if (!Files.isDirectory(privateDirectory, LinkOption.NOFOLLOW_LINKS) || !Files.isRegularFile(original, LinkOption.NOFOLLOW_LINKS) || !Files.isRegularFile(staged, LinkOption.NOFOLLOW_LINKS)) return new Result(Status.REQUIRES_REVIEW, "Private copies unavailable");
+            Path directory = privateDirectory.toRealPath();
+            Path before = original.toRealPath(), after = staged.toRealPath();
             Path siblingBackups = directory.getParent() != null ? directory.getParent().resolve("backups") : null;
             boolean beforeAllowed = directory.equals(before.getParent())
                 || siblingBackups != null && Files.isDirectory(siblingBackups, LinkOption.NOFOLLOW_LINKS)
-                    && siblingBackups.toRealPath(LinkOption.NOFOLLOW_LINKS).equals(before.getParent());
+                    && siblingBackups.toRealPath().equals(before.getParent());
             if (!beforeAllowed || !directory.equals(after.getParent()) || before.equals(after)) return new Result(Status.REQUIRES_REVIEW, "Private copies required");
             long beforeSize = Files.size(before), afterSize = Files.size(after);
             step = "file bytes"; byte[] beforeHash = hash(before, beforeSize), afterHash = hash(after, afterSize);
