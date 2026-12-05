@@ -1641,7 +1641,8 @@ function App() {
             requireRescan(new Set(renameTargets.map(t => t.jpegUri)), 'Photos were renamed. Rescan the folder to refresh filenames.');
           }
         } catch (renameErr) {
-          setDraftMessage(`Edits finished, but renaming failed: ${renameErr.message || 'check folder access'}.`);
+          requireRescan(new Set(renameTargets.map(t => t.jpegUri)), 'Rename results may have changed filenames. Inspect rename history and rescan the folder.');
+          setDraftMessage(`Edits finished, but renaming did not finish: ${renameErr.message || 'check folder access'}. Check rename history and inspect the folder before retrying.`);
         }
       }
       draftRunning.current = false; setDraftWorking(false); setBatchWriting(false); setBatchStopping(false);
@@ -2328,7 +2329,7 @@ function App() {
         const label = outcome ? labels[outcome.status] || 'Check write record' : batchResult.uncertain ? 'Status unknown · check write record'
           : previouslyCompleted || (stoppedHere ? 'Needs review' : 'Not processed');
         const renamed = renameResult?.items?.find(entry => entry.reviewId === item.reviewId || entry.originalJpegName === item.name);
-        const mtimeLabel = outcome?.mtime === 'UPDATED' ? 'File modified time updated and verified' : outcome?.mtime === 'UNCHANGED' ? 'File modified time already matched' : outcome?.mtime === 'UNAVAILABLE' ? 'File modified time could not be updated on this storage provider' : '';
+        const mtimeLabel = outcome?.mtime === 'UPDATED' ? 'File modified time updated and verified' : outcome?.mtime === 'UNCHANGED' ? 'File modified time already matched' : outcome?.mtime === 'UNAVAILABLE' ? 'File modified time could not be verified; inspect the file before retrying' : '';
         return <li key={item.reviewId}><div><strong>{item.name}</strong><span>{label}</span>{reason && <span>{reason}</span>}{mtimeLabel && <span>{mtimeLabel}</span>}{outcome?.gallery && <span>{outcome.gallery === 'SCANNED' ? 'Gallery scan completed' : 'Gallery refresh could not be confirmed · it may show old details'}</span>}{renamed && <span>{renamed.reverted ? `Reverted to ${renamed.originalJpegName}${renamed.originalOrfName ? ` (+ ${renamed.originalOrfName})` : ''}` : renamed.status === 'RENAMED' ? `Renamed to ${renamed.actualJpegName}${renamed.actualOrfName ? ` (+ ${renamed.actualOrfName})` : ''}` : renamed.status === 'UNCHANGED' ? 'Filename unchanged' : `Rename: ${renamed.reason || renamed.status}`}</span>}</div></li>;
       })}</ul>{((renameResult && renameResult.status !== 'NO_CHANGES' && renameResult.status !== 'REVERTED') || (rescanRequired.size > 0 && (canRescanFolder || canRescanPhotos))) && <div className="actions">{rescanRequired.size > 0 && (canRescanFolder || canRescanPhotos) && <button type="button" className="primary" disabled={scanning || updatingAccess || draftWorking} onClick={() => canRescanFolder ? resumeFolder() : resumePhotos()}>{canRescanFolder ? 'Rescan folder now' : 'Rescan photos now'}</button>}{renameResult && renameResult.status !== 'NO_CHANGES' && renameResult.status !== 'REVERTED' && <button type="button" disabled={draftWorking} onClick={() => revertRenames(renameResult.renameId)}>Revert renames from this batch</button>}</div>}</section>}
       {snapshot && draftOutcomeFiles.length > 0 && (() => {
@@ -2395,12 +2396,13 @@ function App() {
         {writeAvailable && canReviewSavedBatch(batch) && <button disabled={draftWorking} onClick={() => reopenBatchReview(batch)}>Review remaining edits</button>}
         <ul className="sessions">{batch.photos.map(photo => {
         const labels = { PENDING: 'No completed edit recorded', NO_CHANGE: 'No changes were needed', COMMITTED: 'Edited and checked', COMMITTED_RESULT_MISSING: 'Edit checked · result record incomplete', NEEDS_RECOVERY: 'Check write record and restore if needed', RESTORED: 'Original restored', ABORTED: 'Unstarted write closed', CLEANUP_INTERRUPTED: 'Backup removal interrupted', CLEANED: 'Backup removed', EDITED_CLEANUP_INTERRUPTED: 'Edited photo · backup removal interrupted', EDITED_BACKUP_REMOVED: 'Edited photo · backup removed', NEEDS_REVIEW: 'Record needs review' };
-        return <li key={photo.reviewId}><div><strong>{photo.name || `Photo ${photo.reviewId.slice(0, 8)}`}</strong><span>{labels[photo.state] || 'Record needs review'}</span></div></li>;
+        const mtimeLabels = { REQUESTED: 'Modification-time update requested; no attempt recorded', STARTED: 'Modification-time update interrupted or outcome unknown', UPDATED: 'Modification time updated and checked', UNCHANGED: 'Modification time already matched', UNVERIFIED: 'Modification-time result could not be verified' };
+        return <li key={photo.reviewId}><div><strong>{photo.name || `Photo ${photo.reviewId.slice(0, 8)}`}</strong><span>{labels[photo.state] || 'Record needs review'}</span>{photo.mtimeStatus && <span>{mtimeLabels[photo.mtimeStatus] || 'Modification-time result needs review'}</span>}</div></li>;
       })}</ul></>}</details>)}</section>}
       {renameHistory && <section aria-label="Rename history"><h3>Rename history</h3>{renameHistory.length === 0 ? <p>No rename batches recorded yet.</p> : renameHistory.map(record => {
         const renamedCount = (record.items || []).filter(item => item.status === 'RENAMED' || item.status === 'AUTO_SUFFIXED' || item.status === 'ORF_AUTO_SUFFIXED' || item.status === 'JPEG_ONLY_ORF_FAILED').length;
-        const canRevert = record.status !== 'REVERTED' && renamedCount > 0;
-        return <details key={record.renameId}><summary>Rename {record.renameId.slice(0, 8)} · {renamedCount} file(s) · {record.status === 'REVERTED' ? 'Reverted' : record.status === 'PARTIAL_REVERT' ? 'Partially reverted' : 'Applied'}</summary>
+        const canRevert = record.status !== 'REVERTED' && (renamedCount > 0 || (record.items || []).some(item => item.status?.endsWith('_PENDING') || item.status === 'JPEG_RENAMED'));
+        return <details key={record.renameId}><summary>Rename {record.renameId.slice(0, 8)} · {renamedCount} file(s) · {record.status === 'REVERTED' ? 'Reverted' : record.status === 'PARTIAL_REVERT' ? 'Partially reverted' : record.status === 'IN_PROGRESS' ? 'Interrupted or in progress · inspect folder' : 'Applied'}</summary>
           {canRevert && writeAvailable && <div className="actions"><button type="button" disabled={draftWorking} onClick={() => revertRenames(record.renameId)}>Revert renames</button></div>}
           <ul className="sessions">{(record.items || []).map((item, idx) => <li key={`${record.renameId}-${idx}`}><div><strong>{item.originalJpegName}</strong><span>{item.reverted ? `Reverted back to ${item.originalJpegName}` : item.actualJpegName ? `→ ${item.actualJpegName}${item.actualOrfName ? ` (+ ${item.actualOrfName})` : ''}` : item.status}{item.reason ? ` · ${item.reason}` : ''}{item.revertNote ? ` · ${item.revertNote}` : ''}</span></div></li>)}</ul>
         </details>;

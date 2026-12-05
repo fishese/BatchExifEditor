@@ -6,9 +6,9 @@ The dated entries and original checkpoints below are historical; they do not all
 
 Recommended order before broader release:
 
-1. Gate the optional rename path until it has durable per-step intent and outcome records, interruption recovery, identity-bound reversion and safe coordination with other mutations. Include partial pair failures and provider behavior in its acceptance criteria.
+1. Keep optional rename available at the user's direction while improving per-step intent and outcome records, interruption recovery, identity-bound reversion and coordination with other mutations. Include partial pair failures and provider behavior in its acceptance criteria. The sole user accepts the present interruption risk (2026-12-05).
 2. Integrate optional rename and modification-time outcomes into durable batch/restart reporting. Validate their interaction with retained backups, cleanup, stop, backgrounding and process death; establish the exact supported provider/device scope.
-3. Run grouped acceptance on the current candidate for both selection paths, including mixed and unsupported inputs, no-op/redo, cancellation, exact restore, and independent metadata and coded-image checks. Exercise rename and modification time separately on authorized synthetic fixtures once their safety gates are met. Earlier version-2 tests do not establish this coverage for version 16.
+3. Run grouped acceptance on the current candidate for both selection paths, including mixed and unsupported inputs, no-op/redo, cancellation, exact restore, and independent metadata and coded-image checks. Exercise rename and modification time separately on authorized synthetic fixtures. Earlier version-2 tests do not establish this coverage for version 16.
 4. Continue documenting and testing limitations around external writers, storage exhaustion, provider behavior and physical power loss. Removable media and automatic time-based backup expiry remain future work; do not broaden support based on synthetic tests alone.
 
 These are review recommendations, not an assertion that the milestones are complete or a change to the user's feature decisions.

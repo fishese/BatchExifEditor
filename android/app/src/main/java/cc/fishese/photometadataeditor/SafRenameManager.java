@@ -7,6 +7,8 @@ import android.net.Uri;
 import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.system.Os;
+import android.system.OsConstants;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -39,7 +41,7 @@ import java.util.UUID;
  * live folder pre-checks, post-rename exact-name verification, and durable revert logs.
  */
 final class SafRenameManager {
-    private static final int MAGIC = 0x504d524e, VERSION = 1, MAX_RECORD_BYTES = 1024 * 1024;
+    private static final int MAGIC = 0x504d524e, VERSION = 2, MAX_RECORD_BYTES = 1024 * 1024;
     private static final int MAX_ITEMS = 256;
     private static final int MAX_NAME_LENGTH = 200;
     private static final int MAX_HISTORY_FILES = 100;
@@ -58,6 +60,8 @@ final class SafRenameManager {
         String renameDocument(String docUri, String targetDisplayName) throws Exception;
         String queryDisplayName(String docUri) throws Exception;
         void scanFile(String docUri);
+        String digest(String docUri) throws Exception;
+        default void syncHistory(Path directory) throws Exception { }
     }
 
     static final class RenameRequest {
@@ -68,9 +72,14 @@ final class SafRenameManager {
         final String companionUri;
         final String originalOrfName;
         final String targetOrfName;
+        final String expectedJpegDigest;
 
         RenameRequest(String reviewId, String jpegUri, String originalJpegName, String targetJpegName,
                       String companionUri, String originalOrfName, String targetOrfName) {
+            this(reviewId, jpegUri, originalJpegName, targetJpegName, companionUri, originalOrfName, targetOrfName, null);
+        }
+        RenameRequest(String reviewId, String jpegUri, String originalJpegName, String targetJpegName,
+                      String companionUri, String originalOrfName, String targetOrfName, String expectedJpegDigest) {
             this.reviewId = reviewId;
             this.jpegUri = jpegUri;
             this.originalJpegName = originalJpegName;
@@ -78,6 +87,7 @@ final class SafRenameManager {
             this.companionUri = companionUri;
             this.originalOrfName = originalOrfName;
             this.targetOrfName = targetOrfName;
+            this.expectedJpegDigest = expectedJpegDigest;
         }
     }
 
@@ -97,6 +107,7 @@ final class SafRenameManager {
         final String reason;
         final boolean reverted;
         final String revertNote;
+        String jpegDigest, orfDigest;
 
         RecordItem(String reviewId, String originalJpegName, String targetJpegName, String actualJpegName,
                    String originalJpegUri, String newJpegUri, String originalOrfName, String targetOrfName,
@@ -140,15 +151,19 @@ final class SafRenameManager {
             writeNullable(out, reason);
             out.writeBoolean(reverted);
             writeNullable(out, revertNote);
+            writeNullable(out, jpegDigest);
+            writeNullable(out, orfDigest);
         }
 
-        private static RecordItem readFrom(DataInputStream in) throws IOException {
-            return new RecordItem(
+        private static RecordItem readFrom(DataInputStream in, int version) throws IOException {
+            RecordItem item = new RecordItem(
                 readNullable(in), in.readUTF(), in.readUTF(), readNullable(in),
                 readNullable(in), readNullable(in), readNullable(in), readNullable(in),
                 readNullable(in), readNullable(in), readNullable(in), in.readUTF(),
                 readNullable(in), in.readBoolean(), readNullable(in)
             );
+            if (version >= 2) { item.jpegDigest = readNullable(in); item.orfDigest = readNullable(in); }
+            return item;
         }
     }
 
@@ -193,7 +208,9 @@ final class SafRenameManager {
                 throw new IOException("Rename record checksum mismatch");
             }
             try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(body))) {
-                if (in.readInt() != MAGIC || in.readInt() != VERSION) throw new IOException("Unsupported rename record version");
+                if (in.readInt() != MAGIC) throw new IOException("Unsupported rename record version");
+                int version = in.readInt();
+                if (version < 1 || version > VERSION) throw new IOException("Unsupported rename record version");
                 String id = in.readUTF();
                 if (!id.matches("[a-f0-9]{32}")) throw new IOException("Invalid rename record ID");
                 long createdAt = in.readLong();
@@ -202,7 +219,7 @@ final class SafRenameManager {
                 int count = in.readInt();
                 if (count < 0 || count > MAX_ITEMS) throw new IOException("Invalid rename item count");
                 List<RecordItem> items = new ArrayList<>(count);
-                for (int i = 0; i < count; i++) items.add(RecordItem.readFrom(in));
+                for (int i = 0; i < count; i++) items.add(RecordItem.readFrom(in, version));
                 if (in.available() != 0) throw new IOException("Unexpected trailing rename record data");
                 return new BatchRecord(id, createdAt, folderUri, status, items);
             }
@@ -223,6 +240,25 @@ final class SafRenameManager {
     static FolderOps androidFolderOps(Context context) {
         Context app = context.getApplicationContext();
         return new FolderOps() {
+            @Override public String digest(String docUri) throws Exception {
+                MessageDigest digest = MessageDigest.getInstance("SHA-256");
+                try (java.io.InputStream in = app.getContentResolver().openInputStream(Uri.parse(docUri))) {
+                    if (in == null) throw new IOException("Cannot read file for rename verification");
+                    byte[] buffer = new byte[65536];
+                    int n;
+                    while ((n = in.read(buffer)) != -1) {
+                        if (Thread.currentThread().isInterrupted()) throw new InterruptedException("Rename verification interrupted");
+                        digest.update(buffer, 0, n);
+                    }
+                }
+                StringBuilder hex = new StringBuilder(64);
+                for (byte b : digest.digest()) hex.append(String.format(Locale.ROOT, "%02x", b & 0xff));
+                return hex.toString();
+            }
+            @Override public void syncHistory(Path directory) throws Exception {
+                java.io.FileDescriptor fd = Os.open(directory.toString(), OsConstants.O_RDONLY | OsConstants.O_CLOEXEC | OsConstants.O_NOFOLLOW, 0);
+                try { Os.fsync(fd); } finally { Os.close(fd); }
+            }
             @Override public Map<String, List<DocEntry>> listChildrenByLowerName(String folderUri) throws Exception {
                 Uri tree = Uri.parse(folderUri);
                 String treeId = DocumentsContract.getTreeDocumentId(tree);
@@ -314,9 +350,13 @@ final class SafRenameManager {
         Set<String> occupied = new HashSet<>(live.keySet());
         List<RecordItem> results = new ArrayList<>();
         int renamedAny = 0;
+        String renameId = UUID.randomUUID().toString().replace("-", "");
+        long createdAt = System.currentTimeMillis();
 
         for (RenameRequest req : requests) {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException("Rename batch interrupted");
+            live = ops.listChildrenByLowerName(folderUri);
+            occupied = new HashSet<>(live.keySet());
             if (req == null || req.originalJpegName == null || req.targetJpegName == null || req.jpegUri == null) {
                 results.add(failedItem(req, "SKIPPED", "Missing filename details"));
                 continue;
@@ -382,19 +422,43 @@ final class SafRenameManager {
 
             String newJpegUri = jpegEntry.uri;
             String actualJpegName = req.originalJpegName;
+            int pendingIndex = results.size();
+            results.add(new RecordItem(req.reviewId, req.originalJpegName, req.targetJpegName, actualJpegName,
+                jpegEntry.uri, newJpegUri, req.originalOrfName, req.targetOrfName, req.originalOrfName,
+                orfEntry == null ? null : orfEntry.uri, orfEntry == null ? null : orfEntry.uri,
+                "JPEG_RENAME_PENDING", "Rename was interrupted or its outcome is uncertain; inspect the folder", false, null));
+            saveRecord(new BatchRecord(renameId, createdAt, folderUri, "IN_PROGRESS", results));
             try {
+                if (req.expectedJpegDigest != null && !req.expectedJpegDigest.equals(results.get(pendingIndex).jpegDigest))
+                    throw new IOException("JPEG no longer matches its reviewed edit");
                 if (!jpegSame) {
+                    Map<String, List<DocEntry>> fresh = ops.listChildrenByLowerName(folderUri);
+                    List<DocEntry> current = fresh.get(origJpegKey);
+                    if (current == null || current.size() != 1 || !jpegEntry.uri.equals(current.get(0).uri)
+                        || hasStemCollision(fresh.keySet(), targetStem, own)
+                        || !results.get(pendingIndex).jpegDigest.equals(ops.digest(jpegEntry.uri)))
+                        throw new IOException("JPEG or destination changed before rename");
                     newJpegUri = ops.renameDocument(jpegEntry.uri, req.targetJpegName);
                     actualJpegName = ops.queryDisplayName(newJpegUri);
+                    if (!results.get(pendingIndex).jpegDigest.equals(ops.digest(newJpegUri))) throw new IOException("Renamed JPEG bytes changed");
                     occupied.remove(origJpegKey);
                     occupied.add(actualJpegName.toLowerCase(Locale.ROOT));
                     ops.scanFile(jpegEntry.uri);
                     ops.scanFile(newJpegUri);
                 }
             } catch (Exception failed) {
-                results.add(failedItem(req, "FAILED", "Could not rename JPEG file"));
-                continue;
+                // A provider may have changed the name before throwing or before the query failed.
+                // Preserve the pre-operation record and stop rather than claim it was unchanged.
+                throw new IOException("JPEG rename outcome is uncertain; check rename history and the folder", failed);
             }
+
+            results.remove(pendingIndex);
+            results.add(new RecordItem(req.reviewId, req.originalJpegName, req.targetJpegName, actualJpegName,
+                jpegEntry.uri, newJpegUri, req.originalOrfName, req.targetOrfName, req.originalOrfName,
+                orfEntry == null ? null : orfEntry.uri, orfEntry == null ? null : orfEntry.uri,
+                "JPEG_RENAMED", "JPEG rename recorded; ORF rename may still be pending", false, null));
+            saveRecord(new BatchRecord(renameId, createdAt, folderUri, "IN_PROGRESS", results));
+            results.remove(pendingIndex);
 
             if (!req.targetJpegName.equals(actualJpegName)) {
                 renamedAny++;
@@ -415,13 +479,29 @@ final class SafRenameManager {
             }
 
             try {
+                results.add(new RecordItem(req.reviewId, req.originalJpegName, req.targetJpegName, actualJpegName,
+                    jpegEntry.uri, newJpegUri, req.originalOrfName, req.targetOrfName, req.originalOrfName,
+                    orfEntry.uri, orfEntry.uri, "ORF_RENAME_PENDING",
+                    "ORF rename was interrupted or its outcome is uncertain; inspect the folder", false, null));
+                saveRecord(new BatchRecord(renameId, createdAt, folderUri, "IN_PROGRESS", results));
+                Map<String, List<DocEntry>> fresh = ops.listChildrenByLowerName(folderUri);
+                List<DocEntry> current = fresh.get(origOrfKey);
+                if (current == null || current.size() != 1 || !orfEntry.uri.equals(current.get(0).uri)
+                    || !results.get(pendingIndex).orfDigest.equals(ops.digest(orfEntry.uri)))
+                    throw new IOException("ORF changed before rename");
+                Set<String> pairNames = new HashSet<>();
+                pairNames.add(origOrfKey);
+                pairNames.add(actualJpegName.toLowerCase(Locale.ROOT));
+                if (hasStemCollision(fresh.keySet(), targetStem, pairNames)) throw new IOException("Destination changed before ORF rename");
                 String newOrfUri = ops.renameDocument(orfEntry.uri, req.targetOrfName);
                 String actualOrfName = ops.queryDisplayName(newOrfUri);
+                if (!results.get(pendingIndex).orfDigest.equals(ops.digest(newOrfUri))) throw new IOException("Renamed ORF bytes changed");
                 occupied.remove(origOrfKey);
                 occupied.add(actualOrfName.toLowerCase(Locale.ROOT));
                 ops.scanFile(orfEntry.uri);
                 ops.scanFile(newOrfUri);
                 renamedAny++;
+                results.remove(pendingIndex);
                 if (!req.targetOrfName.equals(actualOrfName)) {
                     results.add(new RecordItem(req.reviewId, req.originalJpegName, req.targetJpegName, actualJpegName,
                         jpegEntry.uri, newJpegUri, req.originalOrfName, req.targetOrfName, actualOrfName,
@@ -434,18 +514,14 @@ final class SafRenameManager {
                         "RENAMED", null, false, null));
                 }
             } catch (Exception failed) {
-                renamedAny++;
-                results.add(new RecordItem(req.reviewId, req.originalJpegName, req.targetJpegName, actualJpegName,
-                    jpegEntry.uri, newJpegUri, req.originalOrfName, req.targetOrfName, null,
-                    orfEntry.uri, null,
-                    "JPEG_ONLY_ORF_FAILED", "JPEG renamed, but matching ORF could not be renamed", false, null));
+                throw new IOException("ORF rename outcome is uncertain; check rename history and the folder", failed);
             }
+            saveRecord(new BatchRecord(renameId, createdAt, folderUri, "IN_PROGRESS", results));
         }
 
-        String renameId = UUID.randomUUID().toString().replace("-", "");
         String batchStatus = renamedAny > 0 ? "APPLIED" : "NO_CHANGES";
-        BatchRecord record = new BatchRecord(renameId, System.currentTimeMillis(), folderUri, batchStatus, results);
-        if (renamedAny > 0) saveRecord(record);
+        BatchRecord record = new BatchRecord(renameId, createdAt, folderUri, batchStatus, results);
+        if (renamedAny > 0 || Files.exists(historyDirectory.resolve(renameId + ".rename"))) saveRecord(record);
         return record;
     }
 
@@ -474,11 +550,22 @@ final class SafRenameManager {
         Map<String, List<DocEntry>> live = ops.listChildrenByLowerName(original.folderUri);
         Set<String> occupied = new HashSet<>(live.keySet());
 
-        RecordItem[] updated = new RecordItem[original.items.size()];
+        RecordItem[] updated = original.items.toArray(new RecordItem[0]);
         int revertable = 0, revertedCount = 0;
 
         for (int i = original.items.size() - 1; i >= 0; i--) {
             RecordItem item = original.items.get(i);
+            if (item.status.endsWith("_PENDING")) {
+                RecordItem resolved = reconcilePending(item, live);
+                if (resolved == null) {
+                    updated[i] = withRevert(item, false, "Rename outcome is uncertain; inspect both filenames before making changes");
+                    continue;
+                }
+                item = resolved;
+                updated[i] = item;
+                saveRecord(new BatchRecord(original.renameId, original.createdAt, original.folderUri,
+                    "PARTIAL_REVERT", Arrays.asList(updated)));
+            }
             if (item.reverted || !item.wasRenamed()) {
                 updated[i] = item;
                 continue;
@@ -491,8 +578,12 @@ final class SafRenameManager {
             DocEntry liveOrf = null;
             if (needOrfRevert) {
                 List<DocEntry> found = live.get(item.actualOrfName.toLowerCase(Locale.ROOT));
-                if (found == null || found.size() != 1) {
+                if (found == null || found.size() != 1 || item.newOrfUri == null || !item.newOrfUri.equals(found.get(0).uri)) {
                     updated[i] = withRevert(item, false, "Renamed ORF is missing or ambiguous in folder");
+                    continue;
+                }
+                if (item.orfDigest == null || !item.orfDigest.equals(ops.digest(found.get(0).uri))) {
+                    updated[i] = withRevert(item, false, "ORF contents cannot be verified against the rename record");
                     continue;
                 }
                 if (occupied.contains(item.originalOrfName.toLowerCase(Locale.ROOT))
@@ -506,8 +597,12 @@ final class SafRenameManager {
             DocEntry liveJpeg = null;
             if (needJpegRevert) {
                 List<DocEntry> found = live.get(item.actualJpegName.toLowerCase(Locale.ROOT));
-                if (found == null || found.size() != 1) {
+                if (found == null || found.size() != 1 || item.newJpegUri == null || !item.newJpegUri.equals(found.get(0).uri)) {
                     updated[i] = withRevert(item, false, "Renamed JPEG is missing or ambiguous in folder");
+                    continue;
+                }
+                if (item.jpegDigest == null || !item.jpegDigest.equals(ops.digest(found.get(0).uri))) {
+                    updated[i] = withRevert(item, false, "JPEG contents cannot be verified against the rename record");
                     continue;
                 }
                 if (occupied.contains(item.originalJpegName.toLowerCase(Locale.ROOT))
@@ -520,22 +615,37 @@ final class SafRenameManager {
 
             try {
                 if (needOrfRevert) {
+                    updated[i] = withStatus(item, "ORF_REVERT_PENDING");
+                    saveRecord(new BatchRecord(original.renameId, original.createdAt, original.folderUri,
+                        "IN_PROGRESS", Arrays.asList(updated)));
                     String restoredOrfUri = ops.renameDocument(liveOrf.uri, item.originalOrfName);
                     String actual = ops.queryDisplayName(restoredOrfUri);
-                    if (!item.originalOrfName.equals(actual)) {
-                        updated[i] = withRevert(item, false, "ORF revert produced unexpected name (" + actual + ")");
+                    if (!item.originalOrfName.equals(actual) || !item.orfDigest.equals(ops.digest(restoredOrfUri))) {
+                        updated[i] = withRevert(updated[i], false, "ORF revert could not be verified (" + actual + ")");
                         continue;
                     }
                     occupied.remove(item.actualOrfName.toLowerCase(Locale.ROOT));
                     occupied.add(item.originalOrfName.toLowerCase(Locale.ROOT));
                     ops.scanFile(liveOrf.uri);
                     ops.scanFile(restoredOrfUri);
+                    // Preserve each successfully reversed half independently, so a later
+                    // JPEG failure can be retried without requiring the old ORF name.
+                    item = new RecordItem(item.reviewId, item.originalJpegName, item.targetJpegName, item.actualJpegName,
+                        item.originalJpegUri, item.newJpegUri, item.originalOrfName, item.targetOrfName,
+                        item.originalOrfName, item.originalOrfUri, restoredOrfUri, item.status, item.reason,
+                        false, "ORF reverted; JPEG still needs reverting");
+                    updated[i] = item;
+                    saveRecord(new BatchRecord(original.renameId, original.createdAt, original.folderUri,
+                        "PARTIAL_REVERT", Arrays.asList(updated)));
                 }
                 if (needJpegRevert) {
+                    updated[i] = withStatus(item, "JPEG_REVERT_PENDING");
+                    saveRecord(new BatchRecord(original.renameId, original.createdAt, original.folderUri,
+                        "IN_PROGRESS", Arrays.asList(updated)));
                     String restoredJpegUri = ops.renameDocument(liveJpeg.uri, item.originalJpegName);
                     String actual = ops.queryDisplayName(restoredJpegUri);
-                    if (!item.originalJpegName.equals(actual)) {
-                        updated[i] = withRevert(item, false, "JPEG revert produced unexpected name (" + actual + ")");
+                    if (!item.originalJpegName.equals(actual) || !item.jpegDigest.equals(ops.digest(restoredJpegUri))) {
+                        updated[i] = withRevert(updated[i], false, "JPEG revert could not be verified (" + actual + ")");
                         continue;
                     }
                     occupied.remove(item.actualJpegName.toLowerCase(Locale.ROOT));
@@ -546,7 +656,7 @@ final class SafRenameManager {
                 revertedCount++;
                 updated[i] = withRevert(item, true, null);
             } catch (Exception failed) {
-                updated[i] = withRevert(item, false, "Could not revert filename");
+                if (!updated[i].status.endsWith("_PENDING")) updated[i] = withRevert(item, false, "Could not revert filename");
             }
         }
 
@@ -554,7 +664,7 @@ final class SafRenameManager {
         Collections.addAll(nextItems, updated);
         boolean allReverted = true;
         for (RecordItem item : nextItems) {
-            if (item.wasRenamed() && !item.reverted) { allReverted = false; break; }
+            if ((item.wasRenamed() || item.status.endsWith("_PENDING")) && !item.reverted) { allReverted = false; break; }
         }
         String nextStatus = allReverted ? "REVERTED" : (revertedCount > 0 ? "PARTIAL_REVERT" : original.status);
         BatchRecord saved = new BatchRecord(original.renameId, original.createdAt, original.folderUri, nextStatus, nextItems);
@@ -563,8 +673,25 @@ final class SafRenameManager {
     }
 
     private void saveRecord(BatchRecord record) throws Exception {
-        byte[] bytes = record.encode();
         Path target = historyDirectory.resolve(record.renameId + ".rename");
+        BatchRecord previous = Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)
+            ? BatchRecord.decode(Files.readAllBytes(target)) : null;
+        for (int i = 0; i < record.items.size(); i++) {
+            RecordItem item = record.items.get(i);
+            if (previous != null && i < previous.items.size()) {
+                RecordItem old = previous.items.get(i);
+                if (java.util.Objects.equals(item.originalJpegUri, old.originalJpegUri)
+                    && java.util.Objects.equals(item.originalJpegName, old.originalJpegName)) {
+                    item.jpegDigest = old.jpegDigest;
+                    item.orfDigest = old.orfDigest;
+                }
+            }
+            if (item.status.equals("JPEG_RENAME_PENDING") && item.jpegDigest == null) {
+                item.jpegDigest = ops.digest(item.originalJpegUri);
+                if (item.originalOrfUri != null) item.orfDigest = ops.digest(item.originalOrfUri);
+            }
+        }
+        byte[] bytes = record.encode();
         Path temp = historyDirectory.resolve(record.renameId + "." + UUID.randomUUID().toString().replace("-", "") + ".partial");
         try (FileChannel out = FileChannel.open(temp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
             ByteBuffer buffer = ByteBuffer.wrap(bytes);
@@ -576,6 +703,7 @@ final class SafRenameManager {
         } catch (IOException atomicUnsupported) {
             Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
         }
+        ops.syncHistory(historyDirectory);
     }
 
     private static void writeNullable(DataOutputStream out, String value) throws IOException {
@@ -614,5 +742,35 @@ final class SafRenameManager {
             item.actualOrfName, item.originalOrfUri, item.newOrfUri, item.status, item.reason,
             reverted, note
         );
+    }
+
+    private static RecordItem withStatus(RecordItem item, String status) {
+        return new RecordItem(item.reviewId, item.originalJpegName, item.targetJpegName, item.actualJpegName,
+            item.originalJpegUri, item.newJpegUri, item.originalOrfName, item.targetOrfName,
+            item.actualOrfName, item.originalOrfUri, item.newOrfUri, status, item.reason, false, item.revertNote);
+    }
+
+    private RecordItem reconcilePending(RecordItem item, Map<String, List<DocEntry>> live) throws Exception {
+        boolean jpeg = item.status.startsWith("JPEG_");
+        boolean reverse = item.status.endsWith("REVERT_PENDING");
+        String original = jpeg ? item.originalJpegName : item.originalOrfName;
+        String renamed = reverse ? (jpeg ? item.actualJpegName : item.actualOrfName)
+            : (jpeg ? item.targetJpegName : item.targetOrfName);
+        String hash = jpeg ? item.jpegDigest : item.orfDigest;
+        if (original == null || renamed == null || hash == null || original.equalsIgnoreCase(renamed)) return null;
+        List<DocEntry> originals = live.get(original.toLowerCase(Locale.ROOT));
+        List<DocEntry> renamedFiles = live.get(renamed.toLowerCase(Locale.ROOT));
+        if (originals != null && !originals.isEmpty() && renamedFiles != null && !renamedFiles.isEmpty()) return null;
+        List<DocEntry> found = originals != null && !originals.isEmpty() ? originals : renamedFiles;
+        if (found == null || found.size() != 1 || !hash.equals(ops.digest(found.get(0).uri))) return null;
+        DocEntry entry = found.get(0);
+        RecordItem result = new RecordItem(item.reviewId, item.originalJpegName, item.targetJpegName,
+            jpeg ? entry.name : item.actualJpegName, item.originalJpegUri, jpeg ? entry.uri : item.newJpegUri,
+            item.originalOrfName, item.targetOrfName, jpeg ? item.actualOrfName : entry.name,
+            item.originalOrfUri, jpeg ? item.newOrfUri : entry.uri, "RENAMED", item.reason, false,
+            "Interrupted rename checked against saved content");
+        result.jpegDigest = item.jpegDigest;
+        result.orfDigest = item.orfDigest;
+        return result;
     }
 }

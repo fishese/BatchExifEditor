@@ -42,10 +42,10 @@ public final class BatchReportInstrumentedTest {
             assertEquals("2026:02:23 23:59:55", photo.getJSONObject("plannedTime").getString("correctedCaptureTime"));
 
             JSONObject fileName = photo.getJSONObject("plannedFileName");
-            assertEquals("keep", fileName.getString("action"));
+            assertEquals("notRecorded", fileName.getString("action"));
             assertEquals(1, fileName.length());
             JSONObject modificationTime = photo.getJSONObject("plannedFileModificationTime");
-            assertEquals("noCorrection", modificationTime.getString("action"));
+            assertEquals("notRecorded", modificationTime.getString("action"));
             assertTrue(modificationTime.getBoolean("mayChangeOnWrite"));
             assertEquals(2, modificationTime.length());
             assertFalse(photo.toString().contains(Long.toString(source.modified)));

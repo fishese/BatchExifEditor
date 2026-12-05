@@ -2,13 +2,15 @@
 
 Reviewed commit `a83bfe3`, focusing on the current internal candidate, original-file safety, the optional rename and modification-time workflows, and the remaining roadmap. This is a targeted review, not a proof of correctness or a full device/provider audit. Findings below are source-based; no physical device or user photos were accessed.
 
+**Follow-up on the review branch, 2026-12-05:** The user chose to keep rename available and accepts the interruption risk. The branch adds pre-operation rename records, per-file fingerprints and partial-revert checkpoints, shared mutation locking, and saved modification-time attempt statuses. Existing rename records without saved fingerprints remain readable but cannot be automatically reverted because their contents cannot be verified; inspect and rename those files manually. Rename execution still depends on the live web view receiving the batch result, so a completed background edit can leave the requested rename unperformed. This remains open. Provider races, interruption and power-loss behavior need device-level validation; fingerprints do not make provider renames atomic or exclude concurrent external changes.
+
 ## Findings
 
 ### P1 — Rename changes can be lost from recovery history
 
 `SafRenameManager.applyBatch` changes the JPEG and then its ORF before creating and saving a batch record (lines 383–448). Process death, interruption between items, a provider exception after a successful rename but before the name query, or failure to save the final record can leave one or more files renamed without a recoverable record. The exception after a successful JPEG rename is reported as `FAILED` with no actual name, and the equivalent ORF failure is reported as JPEG-only even if the ORF moved. The record writer also does not sync the history directory. This is particularly problematic for a JPEG/ORF pair, where names may no longer match.
 
-Gate the option until durable intent is recorded before each provider mutation and the returned/observed state is recorded after it, with conservative startup recovery for uncertain outcomes. Test process death at each step, post-mutation query failure, and history publication failure on a supported provider. Avoid asserting atomicity across the pair.
+The user elected to keep the option available while its recovery is improved, accepting the present interruption risk. Record durable intent before each provider mutation and the returned/observed state after it, with conservative startup recovery for uncertain outcomes. Test process death at each step, post-mutation query failure, and history publication failure on a supported provider. Avoid asserting atomicity across the pair.
 
 ### P1 — Revert trusts a name rather than the recorded file identity
 

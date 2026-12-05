@@ -47,7 +47,7 @@ final class AndroidBatchWorkflow {
         committedHistory = new CommittedHistoryStore(root, reviews, journals, backups);
         drafts = new PrivateDraftWorkflow(root, plans, backups, checkpoints, reviews, journals, committedHistory);
         executor = new ConfirmedBatchExecutor(batches, reviews, journals, new SafePhotoWriter(root.resolve("stages"), reviews, journals), outcomes, committedHistory);
-        history = new BatchHistory(batches, reviews, journals, outcomes);
+        history = new BatchHistory(batches, reviews, journals, outcomes, new MtimeOutcomeStore(context));
     }
     Preview prepare(String batchId, List<String> ids) throws Exception {
         try (EditJournalStore.OperationGuard operation = journals.acquireOperation()) {
@@ -112,6 +112,21 @@ final class AndroidBatchWorkflow {
             }
             return PhotoMtimeUpdater.update(
                 context, review.source.sourceUri, review.source.sourceName, review.stagedSize, review.stagedSha256, review.time);
+        }
+    }
+    String expectedRenameDigest(EditJournalStore.OperationGuard operation, String id, String uri, String name) throws Exception {
+        journals.requireOperation(root, operation);
+        try (EditJournalStore.Guard guard = journals.acquire(id)) {
+            EditJournalStore.requirePhotoOperation(root, id, operation, guard);
+            PreparedDraftReview review = reviews.readForCleanup(id);
+            if (!review.source.sourceUri.equals(uri) || !review.source.sourceName.equals(name))
+                throw new IOException("Rename source differs from reviewed photo");
+            EditJournalStore.State state = journals.read(guard, review).last();
+            if (state == EditJournalStore.State.COMMITTED || state == EditJournalStore.State.COMMITTED_CLEANED)
+                return review.stagedSha256;
+            if (state == null && review.status == StagedDescriptionVerifier.Status.NO_CHANGE)
+                return review.source.sha256;
+            throw new IOException("Photo edit is not ready for renaming");
         }
     }
     boolean cleanupCommitted(EditJournalStore.OperationGuard operation, String id) throws Exception {

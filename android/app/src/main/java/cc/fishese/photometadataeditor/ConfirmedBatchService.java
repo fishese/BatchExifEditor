@@ -124,6 +124,22 @@ public final class ConfirmedBatchService extends Service {
             .setContentTitle("Photo edit status").setContentText("No active confirmed edit. Check saved batches.")
             .setOnlyAlertOnce(true).build();
     }
+    private static PhotoMtimeUpdater.Result recordMtime(MtimeOutcomeStore store, String batchId,
+            AndroidBatchWorkflow workflow, EditJournalStore.OperationGuard operation, String reviewId,
+            boolean noChange) throws Exception {
+        store.record(batchId, reviewId, "STARTED");
+        PhotoMtimeUpdater.Result result;
+        try {
+            result = workflow.updateCommittedMtime(operation, reviewId, noChange);
+        } catch (InterruptedException interrupted) {
+            throw interrupted; // STARTED remains an explicitly uncertain result.
+        } catch (Exception unavailable) {
+            result = PhotoMtimeUpdater.Result.UNAVAILABLE;
+        }
+        store.record(batchId, reviewId, result == PhotoMtimeUpdater.Result.UNAVAILABLE ? "UNVERIFIED" : result.name());
+        return result;
+    }
+
     private void execute(Session session) {
         JSObject response = null; Exception failure = null;
         try {
@@ -136,7 +152,10 @@ public final class ConfirmedBatchService extends Service {
                 response = new JSObject(); response.put("cancelled", true); response.put("items", new JSArray());
             } else {
                 workflow.confirm(session.batchId, session.token);
-                session.total = workflow.history().inspect(session.batchId).items.size();
+                BatchHistory.Batch confirmed = workflow.history().inspect(session.batchId);
+                session.total = confirmed.items.size();
+                MtimeOutcomeStore mtimeStore = new MtimeOutcomeStore(context);
+                if (session.updateFileMtime) mtimeStore.request(session.batchId, confirmed.items);
                 updateNotification();
                 Map<String, GalleryRefresher.Result> gallery = new HashMap<>();
                 Map<String, Boolean> backupRemoved = new HashMap<>();
@@ -144,7 +163,7 @@ public final class ConfirmedBatchService extends Service {
                 ConfirmedBatchExecutor.Result result = workflow.execute(session.batchId, () -> session.stop, (operation, item) -> {
                     if (item.status == ConfirmedBatchExecutor.Status.COMMITTED || item.status == ConfirmedBatchExecutor.Status.ALREADY_COMMITTED) {
                         if (session.updateFileMtime && !Thread.currentThread().isInterrupted()) {
-                            try { mtimeResults.put(item.reviewId, workflow.updateCommittedMtime(operation, item.reviewId, false)); }
+                            try { mtimeResults.put(item.reviewId, recordMtime(mtimeStore, session.batchId, workflow, operation, item.reviewId, false)); }
                             catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); mtimeResults.put(item.reviewId, PhotoMtimeUpdater.Result.UNAVAILABLE); }
                             catch (Exception unavailable) { mtimeResults.put(item.reviewId, PhotoMtimeUpdater.Result.UNAVAILABLE); }
                         }
@@ -158,7 +177,7 @@ public final class ConfirmedBatchService extends Service {
                             catch (Exception unavailable) { /* Retain backup safely for manual cleanup if automatic cleanup could not verify. */ }
                         }
                     } else if (item.status == ConfirmedBatchExecutor.Status.NO_CHANGE && session.updateFileMtime && !Thread.currentThread().isInterrupted()) {
-                        try { mtimeResults.put(item.reviewId, workflow.updateCommittedMtime(operation, item.reviewId, true)); }
+                        try { mtimeResults.put(item.reviewId, recordMtime(mtimeStore, session.batchId, workflow, operation, item.reviewId, true)); }
                         catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); mtimeResults.put(item.reviewId, PhotoMtimeUpdater.Result.UNAVAILABLE); }
                         catch (Exception unavailable) { mtimeResults.put(item.reviewId, PhotoMtimeUpdater.Result.UNAVAILABLE); }
                     }

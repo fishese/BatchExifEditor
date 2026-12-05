@@ -27,13 +27,16 @@ public final class SafRenameManagerTest {
 
     private static final class FakeFolderOps implements SafRenameManager.FolderOps {
         final Map<String, String> uriToName = new HashMap<>();
+        final Map<String, String> uriToContents = new HashMap<>();
         final Set<String> scanned = new HashSet<>();
         String forceAutoSuffixFor = null;
         String failRenameFor = null;
+        String failQueryFor = null;
 
         String add(String name) {
             String uri = FOLDER_URI + "/document/primary%3Atestexif%2F" + name;
             uriToName.put(uri, name);
+            uriToContents.put(uri, "original:" + name);
             return uri;
         }
 
@@ -55,19 +58,27 @@ public final class SafRenameManagerTest {
                 ? targetDisplayName.replace(".JPG", " (1).JPG")
                 : targetDisplayName;
             uriToName.remove(docUri);
+            String contents = uriToContents.remove(docUri);
             String nextUri = FOLDER_URI + "/document/primary%3Atestexif%2F" + assigned;
             uriToName.put(nextUri, assigned);
+            uriToContents.put(nextUri, contents);
             return nextUri;
         }
 
         @Override public String queryDisplayName(String docUri) throws Exception {
             String name = uriToName.get(docUri);
             if (name == null) throw new IOException("Missing renamed document");
+            if (name.equals(failQueryFor)) throw new IOException("Simulated post-rename query failure");
             return name;
         }
 
         @Override public void scanFile(String docUri) {
             scanned.add(docUri);
+        }
+        @Override public String digest(String docUri) throws Exception {
+            String contents = uriToContents.get(docUri);
+            if (contents == null) throw new IOException("Missing file");
+            return contents;
         }
     }
 
@@ -128,7 +139,6 @@ public final class SafRenameManagerTest {
         String partialUri = ops.add("P3.JPG");
         String partialOrf = ops.add("P3.ORF");
         ops.forceAutoSuffixFor = "P2.JPG";
-        ops.failRenameFor = "P3.ORF";
 
         SafRenameManager.BatchRecord record = manager.applyBatch(FOLDER_URI, Arrays.asList(
             new SafRenameManager.RenameRequest("r0", existingUri, "IMG_20251203_100000_001.JPG", "IMG_20251203_100000_001.JPG", null, null, null),
@@ -142,7 +152,7 @@ public final class SafRenameManagerTest {
         assertEquals("AUTO_SUFFIXED", record.items.get(2).status);
         assertEquals("IMG_20251203_100001_001 (1).JPG", record.items.get(2).actualJpegName);
         assertTrue(ops.uriToName.containsValue("P2.ORF"));
-        assertEquals("JPEG_ONLY_ORF_FAILED", record.items.get(3).status);
+        assertEquals("RENAMED", record.items.get(3).status);
 
         // Reverting restores both the auto-suffixed JPEG and the partial JPEG cleanly.
         ops.forceAutoSuffixFor = null;
@@ -153,6 +163,66 @@ public final class SafRenameManagerTest {
         assertTrue(ops.uriToName.containsValue("P2.ORF"));
         assertTrue(ops.uriToName.containsValue("P3.JPG"));
         assertTrue(ops.uriToName.containsValue("P3.ORF"));
+    }
+
+    @Test public void uncertainProviderFailureKeepsIntentInHistory() throws Exception {
+        String jpg = ops.add("P4.JPG");
+        String raw = ops.add("P4.ORF");
+        ops.failQueryFor = "NEW.ORF";
+        try {
+            manager.applyBatch(FOLDER_URI, Collections.singletonList(
+                new SafRenameManager.RenameRequest("r4", jpg, "P4.JPG", "NEW.JPG", raw, "P4.ORF", "NEW.ORF")));
+            fail("Expected uncertain provider result");
+        } catch (IOException expected) { assertTrue(expected.getMessage().contains("uncertain")); }
+        SafRenameManager.BatchRecord saved = manager.listHistory().get(0);
+        assertEquals("IN_PROGRESS", saved.status);
+        assertEquals("ORF_RENAME_PENDING", saved.items.get(0).status);
+        assertTrue(ops.uriToName.containsValue("NEW.JPG"));
+        assertTrue(ops.uriToName.containsValue("NEW.ORF"));
+        ops.add("P4.ORF"); // A conflicting original name makes the interrupted result ambiguous.
+        SafRenameManager.BatchRecord checked = manager.revertBatch(saved.renameId);
+        assertFalse(checked.items.get(0).reverted);
+        assertNotEquals("REVERTED", checked.status);
+    }
+
+    @Test public void partialRevertCanRetryTheRemainingJpeg() throws Exception {
+        String jpg = ops.add("P5.JPG");
+        String raw = ops.add("P5.ORF");
+        SafRenameManager.BatchRecord applied = manager.applyBatch(FOLDER_URI, Collections.singletonList(
+            new SafRenameManager.RenameRequest("r5", jpg, "P5.JPG", "NEW5.JPG", raw, "P5.ORF", "NEW5.ORF")));
+        ops.failRenameFor = "NEW5.JPG";
+        SafRenameManager.BatchRecord partial = manager.revertBatch(applied.renameId);
+        assertFalse(partial.items.get(0).reverted);
+        assertEquals("P5.ORF", partial.items.get(0).actualOrfName);
+        assertTrue(ops.uriToName.containsValue("P5.ORF"));
+        ops.failRenameFor = null;
+        SafRenameManager.BatchRecord retry = manager.revertBatch(applied.renameId);
+        assertEquals("REVERTED", retry.status);
+        assertTrue(ops.uriToName.containsValue("P5.JPG"));
+        assertTrue(ops.uriToName.containsValue("P5.ORF"));
+    }
+
+    @Test public void revertRejectsReplacementAtSameDocumentUri() throws Exception {
+        String jpg = ops.add("P6.JPG");
+        SafRenameManager.BatchRecord applied = manager.applyBatch(FOLDER_URI, Collections.singletonList(
+            new SafRenameManager.RenameRequest("r6", jpg, "P6.JPG", "NEW6.JPG", null, null, null)));
+        String renamed = applied.items.get(0).newJpegUri;
+        ops.uriToContents.put(renamed, "different replacement");
+        SafRenameManager.BatchRecord checked = manager.revertBatch(applied.renameId);
+        assertFalse(checked.items.get(0).reverted);
+        assertTrue(ops.uriToName.containsValue("NEW6.JPG"));
+        assertFalse(ops.uriToName.containsValue("P6.JPG"));
+    }
+
+    @Test public void renameRejectsBytesThatDifferFromCommittedReview() throws Exception {
+        String jpg = ops.add("P7.JPG");
+        try {
+            manager.applyBatch(FOLDER_URI, Collections.singletonList(
+                new SafRenameManager.RenameRequest("r7", jpg, "P7.JPG", "NEW7.JPG", null, null, null, "different reviewed bytes")));
+            fail("Expected changed bytes to stop rename");
+        } catch (IOException expected) { assertTrue(expected.getMessage().contains("uncertain")); }
+        assertTrue(ops.uriToName.containsValue("P7.JPG"));
+        assertFalse(ops.uriToName.containsValue("NEW7.JPG"));
     }
 
     @Test public void rejectsInvalidFilenamesAndPathTraversal() throws Exception {

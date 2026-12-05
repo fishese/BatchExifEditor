@@ -377,7 +377,9 @@ public final class PhotoBrowserPlugin extends Plugin {
                         try {
                             BatchHistory.Batch batch = history.inspect(id); JSArray photos = new JSArray();
                             for (BatchHistory.Item photo : batch.items) {
-                                JSObject value = new JSObject(); value.put("reviewId", photo.id); value.put("name", photo.name); value.put("state", photo.state.name()); photos.put(value);
+                                JSObject value = new JSObject(); value.put("reviewId", photo.id); value.put("name", photo.name); value.put("state", photo.state.name());
+                                if (photo.mtimeStatus != null) value.put("mtimeStatus", photo.mtimeStatus);
+                                photos.put(value);
                             }
                             item.put("available", true); item.put("photos", photos);
                             if (batch.timestampEvidence == LegacyTimestampQuarantine.Kind.TIMESTAMP_EVIDENCE)
@@ -1177,7 +1179,20 @@ public final class PhotoBrowserPlugin extends Plugin {
                             targetOrf
                         ));
                     }
-                    SafRenameManager.BatchRecord record = renameManager().applyBatch(folderUri, requests);
+                    Path root = getContext().getFilesDir().toPath().resolve("private-draft-reviews");
+                    EditJournalStore journals = new EditJournalStore(root.resolve("journals"));
+                    SafRenameManager.BatchRecord record;
+                    try (EditJournalStore.OperationGuard operation = journals.acquireOperation()) {
+                        journals.requireNoTimestampEvidence(operation);
+                        AndroidBatchWorkflow workflow = new AndroidBatchWorkflow(getContext(), root);
+                        List<SafRenameManager.RenameRequest> checked = new ArrayList<>();
+                        for (SafRenameManager.RenameRequest request : requests) {
+                            String expected = workflow.expectedRenameDigest(operation, request.reviewId, request.jpegUri, request.originalJpegName);
+                            checked.add(new SafRenameManager.RenameRequest(request.reviewId, request.jpegUri, request.originalJpegName,
+                                request.targetJpegName, request.companionUri, request.originalOrfName, request.targetOrfName, expected));
+                        }
+                        record = renameManager().applyBatch(folderUri, checked);
+                    }
                     JSObject response = renameRecordJson(record);
                     releaseDraftThread(); call.resolve(response);
                 } catch (InterruptedException cancelled) {
@@ -1211,7 +1226,13 @@ public final class PhotoBrowserPlugin extends Plugin {
             if (draftThread != null) { call.reject("Another draft or rename operation is already running"); return; }
             draftThread = new Thread(() -> {
                 try {
-                    SafRenameManager.BatchRecord record = renameManager().revertBatch(renameId);
+                    Path root = getContext().getFilesDir().toPath().resolve("private-draft-reviews");
+                    EditJournalStore journals = new EditJournalStore(root.resolve("journals"));
+                    SafRenameManager.BatchRecord record;
+                    try (EditJournalStore.OperationGuard operation = journals.acquireOperation()) {
+                        journals.requireNoTimestampEvidence(operation);
+                        record = renameManager().revertBatch(renameId);
+                    }
                     JSObject response = renameRecordJson(record);
                     releaseDraftThread(); call.resolve(response);
                 } catch (Exception failed) {

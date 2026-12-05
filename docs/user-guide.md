@@ -36,6 +36,8 @@ GPS replacement writes EXIF latitude, longitude and hemisphere references even i
 
 In the newer internal candidate, folder selection offers optional JPEG and matching ORF filename changes after Apply, and an optional file modification-time update where storage permits. Both are off by default. ORF contents are not edited. Saving or restoring JPEG bytes can also change the file's modified date. The rename and modification-time options need further interruption, recovery and provider validation; see the [project review](project-review-2026-12-05.md). Image content and unrelated metadata are checked during staging; unsupported preservation or conflicting metadata blocks the photo rather than promising universal metadata support.
 
+For rename history created before fingerprint checks were added, automatic reversal cannot verify the file contents; inspect the folder and rename those files manually if needed. New records retain per-file checks for reversal. If an interrupted rename has an ambiguous outcome, check both filenames in the folder before making further changes.
+
 The app attempts to preserve EXIF ambient temperature, pressure, water depth, acceleration, rating and interoperability version. If safe preservation is unavailable, only the approved removals of these six optional fields may remain, with per-photo **May remove … metadata** warnings and a retained original backup. Inspect those warnings before confirmation. This is not permission to discard arbitrary metadata. The verifier also permits correct newly added image dimensions and the approved EXIF-version encoding change when the same four digits remain.
 
 ## Restore and retain backups

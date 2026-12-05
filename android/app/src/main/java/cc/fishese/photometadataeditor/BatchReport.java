@@ -34,6 +34,7 @@ final class BatchReport {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException("Batch report cancelled");
             if (item == null || item.id == null || !item.id.matches("[a-f0-9]{32}") || item.state == null) throw new IOException("Invalid batch photo");
             JSONObject photo = new JSONObject(); photo.put("reviewId", item.id); photo.put("recordedState", item.state.name());
+            if (item.mtimeStatus != null) photo.put("lastModificationTimeAttempt", item.mtimeStatus);
             if (item.name != null) photo.put("fileName", item.name);
             PreparedDraftReview review = item.review;
             if (review == null) photo.put("planAvailable", false);
@@ -46,10 +47,10 @@ final class BatchReport {
                 time.put("timezone", review.time.zone); time.put("offset", review.time.offset); time.put("cameraErrorSeconds", review.time.cameraErrorSeconds);
                 photo.put("plannedTime", time);
                 JSONObject fileName = new JSONObject();
-                fileName.put("action", "keep");
+                fileName.put("action", "notRecorded");
                 photo.put("plannedFileName", fileName);
                 JSONObject fileModificationTime = new JSONObject();
-                fileModificationTime.put("action", "noCorrection");
+                fileModificationTime.put("action", item.mtimeStatus == null ? "notRecorded" : "updateRequested");
                 fileModificationTime.put("mayChangeOnWrite", true);
                 photo.put("plannedFileModificationTime", fileModificationTime);
                 JSONObject gps = new JSONObject(); gps.put("action", review.gps == null ? "keep" : "replace");
