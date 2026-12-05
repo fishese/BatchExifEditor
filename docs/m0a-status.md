@@ -1,5 +1,13 @@
 # M0a status — updated 2026-12-04
 
+## Branch candidate phone check — 2026-12-05
+
+The `codex/project-review-2026-12-05` branch internal candidate version code 17 (`1.0-exif-internal.16`) was built with the configured signing source, verified as non-debuggable and v2-signed with `WRITE_ACCEPTANCE=true` and `MTIME_PROTOTYPE=false`, and installed in place over version 16 on the Galaxy S24 Ultra running Android 17. The app launched. Its existing app data was not cleared.
+
+An isolated acceptance package exercised a uniquely named synthetic JPEG/ORF pair through the phone's actual primary-storage document provider: rename, independently reopened content checks, reopen of the persisted rename record, revert, and content rechecks passed. The exact synthetic documents were deleted after verification. A modification-time outcome persistence test also passed. In addition, 31 app-private backup, durability, writer-readback and batch-report tests passed; seven app-private draft, edit, restore and batch checks passed after fixing an outdated lock-loss test fixture. One earlier run of that fixture failed because it left a deliberately displaced lock in the journal directory; the corrected test removes that synthetic unknown entry before its retry, retaining the quarantine behavior.
+
+The shared-storage photo-edit-and-restore test and a complete user-interface batch workflow were not run in this session. The isolated test package and its instrumentation package remain installed while further testing is considered. Phone tests do not establish protection against external-writer races or physical power loss, and do not resolve the outstanding web-view-dependent rename dispatch.
+
 ## Codebase audit fixes, performance optimizations, and UX polish — 2026-12-04
 
 A full pass over `web/`, `src/`, and `android/` addressed state-persistence bugs, idle resource usage, scan/thumbnail latency, and storage-cleanup friction:

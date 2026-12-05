@@ -129,6 +129,9 @@ public final class AndroidBatchPreviewInstrumentedTest {
             assertThrows(IOException.class, () -> interrupted.prepare(FIRST_BATCH, items));
             assertTrue(Files.isRegularFile(firstPlan));
             assertFalse(Files.exists(root.resolve("batches").resolve(FIRST_BATCH + ".confirmed")));
+            // The injected unknown journal entry must be resolved before a new operation;
+            // otherwise the quarantine correctly blocks the retry.
+            Files.delete(journals.resolve("displaced.lock"));
 
             SyntheticSource checked = new SyntheticSource(original) {
                 @Override public OriginalBackupPreparer.Opened openOriginal() {
