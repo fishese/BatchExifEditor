@@ -1,6 +1,6 @@
 # Photo Metadata Editor handoff
 
-**2026-12-05 branch candidate:** Version 17 from `codex/project-review-2026-12-05` was installed in place on the phone and launched. Scoped synthetic real-provider rename/revert and app-private edit/recovery checks passed; the complete shared-storage edit-and-restore UI flow was not rerun. Isolated phone acceptance and test packages remain installed. See [test evidence](m0a-status.md) and [review](project-review-2026-12-05.md). The branch is not merged into `master`.
+**2026-12-05 branch candidate:** Version 17 from `codex/project-review-2026-12-05` was installed in place on the phone and launched. Scoped synthetic real-provider rename/revert, shared-storage native edit/restore, partial-write and process-interruption recovery, and app-private checks passed. The complete UI batch flow was not rerun. Temporary isolated acceptance packages were removed after their fixtures were verified and cleaned. See [test evidence](m0a-status.md) and [review](project-review-2026-12-05.md). The branch is not merged into `master`.
 
 Status recorded 2026-12-04. This is a starting point for a new session; check the repository and the user's latest feedback for current state.
 
