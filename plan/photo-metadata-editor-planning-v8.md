@@ -1,5 +1,18 @@
 # Photo Metadata Editor — revised implementation plan (v8)
 
+## Review and remaining priorities — 2026-12-05
+
+The dated entries and original checkpoints below are historical; they do not all describe the current internal candidate. Version 16 exposes opt-in folder-mode JPEG/ORF rename and file modification-time updates, while the separate timestamp and paired-rename research prototypes remain gated. The initial folder and individual-photo flows have scoped target-phone evidence from earlier versions, but the complete current workflow and its newer options have not received equivalent acceptance. See the [project review](../docs/project-review-2026-12-05.md) for specific findings and evidence.
+
+Recommended order before broader release:
+
+1. Gate the optional rename path until it has durable per-step intent and outcome records, interruption recovery, identity-bound reversion and safe coordination with other mutations. Include partial pair failures and provider behavior in its acceptance criteria.
+2. Integrate optional rename and modification-time outcomes into durable batch/restart reporting. Validate their interaction with retained backups, cleanup, stop, backgrounding and process death; establish the exact supported provider/device scope.
+3. Run grouped acceptance on the current candidate for both selection paths, including mixed and unsupported inputs, no-op/redo, cancellation, exact restore, and independent metadata and coded-image checks. Exercise rename and modification time separately on authorized synthetic fixtures once their safety gates are met. Earlier version-2 tests do not establish this coverage for version 16.
+4. Continue documenting and testing limitations around external writers, storage exhaustion, provider behavior and physical power loss. Removable media and automatic time-based backup expiry remain future work; do not broaden support based on synthetic tests alone.
+
+These are review recommendations, not an assertion that the milestones are complete or a change to the user's feature decisions.
+
 **Local session clocks and assignment history, 2026-12-04:** Optional per-session clock overrides now replace the batch residual for assigned photos while automatic grouping retains the batch clock. In-memory undo/redo covers manual assignments and resets when the selection or evidence changes. Synthetic browser and Android emulator UI tests verified distinct draft requests, undo/redo and invalidation; 154 JavaScript and 113 Android host tests passed. These features are not yet installed on the phone. Both descriptor-based hard-link rename probes were denied on one Android 17 emulator; restart-only timestamp observations matched per access path but do not establish mount continuity. Rename and deliberate filesystem-time mutation remain gated.
 
 **EXIF GPS policy update, 2026-12-04:** For the internal JPEG editor, assigned photos use the session's valid coordinates when the user reviews an EXIF GPS replacement. Replacement updates EXIF latitude, longitude and their references. Existing additional EXIF GPS fields and XMP or IPTC locations may keep earlier values. The two choices are replacement and keep, and a session without valid coordinates keeps the photo's EXIF GPS. This decision supersedes the earlier GPS synchronization and conflict rules in the broader specification below. [Current metadata policy](../docs/metadata-policy.md)
